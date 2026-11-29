@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ use crate::storage::gdrive::{
     GDriveBackend, TransferFile, authorize_interactive, clear_saved_tokens, has_saved_tokens,
 };
 use crate::storage::{RemoteFile, StorageBackend};
-use crate::store::{Store, slugify};
+use crate::store::{Channel, Store, slugify, unique_path_in_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferBucket {
@@ -41,11 +41,16 @@ pub struct SyncReport {
     pub deleted_remote: usize,
     pub deleted_local: usize,
     pub linked: usize,
+    pub folder_added: usize,
+    pub folder_removed: usize,
 }
 
 impl SyncReport {
     pub fn had_local_changes(&self) -> bool {
-        self.downloaded > 0 || self.deleted_local > 0
+        self.downloaded > 0
+            || self.deleted_local > 0
+            || self.folder_added > 0
+            || self.folder_removed > 0
     }
 }
 
@@ -67,6 +72,7 @@ pub enum SyncEvent {
         files: Vec<TransferFile>,
     },
     TransferToast(String),
+    FolderLinked(Result<(Channel, usize, usize), String>),
 }
 
 enum SyncCmd {
@@ -74,6 +80,10 @@ enum SyncCmd {
     StartOAuth,
     Disconnect,
     RefreshTransfers,
+    LinkFolder {
+        existing_channel_id: Option<i64>,
+        dir: PathBuf,
+    },
     UploadTransfers {
         bucket: TransferBucket,
         paths: Vec<PathBuf>,
@@ -133,6 +143,13 @@ impl SyncHandle {
 
     pub fn refresh_transfers(&self) {
         let _ = self.tx.send(SyncCmd::RefreshTransfers);
+    }
+
+    pub fn link_folder(&self, existing_channel_id: Option<i64>, dir: PathBuf) {
+        let _ = self.tx.send(SyncCmd::LinkFolder {
+            existing_channel_id,
+            dir,
+        });
     }
 
     pub fn upload_transfers(&self, bucket: TransferBucket, paths: Vec<PathBuf>) {
@@ -287,6 +304,30 @@ fn worker_loop(data_root: PathBuf, cmd_rx: Receiver<SyncCmd>, evt_tx: Sender<Syn
                     ));
                 }
             }
+            Ok(SyncCmd::LinkFolder {
+                existing_channel_id,
+                dir,
+            }) => {
+                let res = match existing_channel_id {
+                    Some(cid) => store.link_existing_channel_to_folder(cid, &dir),
+                    None => store.link_folder_channel(&dir),
+                };
+                match res {
+                    Ok((ch, moved, report)) => {
+                        let _ = evt_tx.send(SyncEvent::FolderLinked(Ok((ch, moved, report.added))));
+                        if backend.is_none() && has_saved_tokens(&data_root) {
+                            backend = GDriveBackend::open(data_root.clone()).ok();
+                        }
+                        if let Some(ref b) = backend {
+                            run_sync_pass(&mut store, b, &evt_tx);
+                            last_poll = Instant::now();
+                        }
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(SyncEvent::FolderLinked(Err(e)));
+                    }
+                }
+            }
             Ok(SyncCmd::UploadTransfers { bucket, paths }) => {
                 if backend.is_none() && has_saved_tokens(&data_root) {
                     backend = GDriveBackend::open(data_root.clone()).ok();
@@ -364,7 +405,7 @@ fn worker_loop(data_root: PathBuf, cmd_rx: Receiver<SyncCmd>, evt_tx: Sender<Syn
                             )));
                             continue;
                         }
-                        let dest_path = unique_dest_path(&dest_dir, &file.filename);
+                        let (_, dest_path) = unique_path_in_dir(&dest_dir, &file.filename);
                         match fs::write(&dest_path, &bytes) {
                             Ok(()) => {
                                 if auto_delete {
@@ -451,37 +492,6 @@ fn refresh_transfers_now(
     let _ = evt_tx.send(SyncEvent::TransfersUpdated { throwaway, files });
 }
 
-fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
-    let safe_name = Path::new(filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("download.bin");
-    let first = dir.join(safe_name);
-    if !first.exists() {
-        return first;
-    }
-    let stem = Path::new(safe_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download");
-    let ext = Path::new(safe_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    for idx in 1..1000 {
-        let candidate = if ext.is_empty() {
-            dir.join(format!("{stem} ({idx})"))
-        } else {
-            dir.join(format!("{stem} ({idx}).{ext}"))
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    first
-}
-
 fn run_sync_pass(store: &mut Store, backend: &dyn StorageBackend, evt_tx: &Sender<SyncEvent>) {
     let _ = evt_tx.send(SyncEvent::StatusChanged(SyncStatus::Syncing));
     match sync_once(store, backend) {
@@ -504,14 +514,41 @@ fn run_sync_pass(store: &mut Store, backend: &dyn StorageBackend, evt_tx: &Sende
 pub fn sync_once(store: &mut Store, backend: &dyn StorageBackend) -> Result<SyncReport, String> {
     let mut report = SyncReport::default();
 
-    // 1. Flush file tombstones first; defer folder tombstones until after moves complete
-    // so merging a channel moves its remote files out before trashing the old folder.
+    // 0. Reconcile any PC folders linked as channels so newly saved files upload and
+    // externally deleted files queue tombstones in this same sync pass.
+    let folder_scan = store.reconcile_all_linked_folders()?;
+    report.folder_added = folder_scan.added;
+    report.folder_removed = folder_scan.removed;
+    let unavailable_channels: HashSet<i64> =
+        folder_scan.unavailable_channels.into_iter().collect();
+
+    // 1. Flush file tombstones first; only defer a folder tombstone to Step 6 when
+    // local images still reference remote files inside it (e.g. channel merge).
+    let referenced_remote_ids: HashSet<String> = store
+        .list_images_sync()?
+        .into_iter()
+        .filter_map(|i| i.remote_id)
+        .collect();
     let mut pending_folder_tombstones = Vec::new();
     let mut pending_folder_ids: HashSet<String> = HashSet::new();
     for tomb in store.list_tombstones()? {
         if tomb.kind == "folder" {
-            pending_folder_ids.insert(tomb.remote_id.clone());
-            pending_folder_tombstones.push(tomb);
+            let has_referenced_children = backend
+                .list_files(&tomb.remote_id)
+                .map(|files| {
+                    files
+                        .iter()
+                        .any(|rf| referenced_remote_ids.contains(&rf.remote_id))
+                })
+                .unwrap_or(false);
+            if has_referenced_children {
+                pending_folder_ids.insert(tomb.remote_id.clone());
+                pending_folder_tombstones.push(tomb);
+            } else {
+                backend.delete_item(&tomb.remote_id)?;
+                store.clear_tombstone(tomb.id)?;
+                report.deleted_remote += 1;
+            }
         } else {
             backend.delete_item(&tomb.remote_id)?;
             store.clear_tombstone(tomb.id)?;
@@ -554,6 +591,9 @@ pub fn sync_once(store: &mut Store, backend: &dyn StorageBackend) -> Result<Sync
         } else {
             backend.ensure_channel_folder(&lc.slug)?
         };
+        if pending_folder_ids.contains(&folder_id) {
+            continue;
+        }
         store.set_channel_remote_id(lc.id, &folder_id)?;
         known_remote_folder_ids.insert(folder_id);
     }
@@ -571,18 +611,19 @@ pub fn sync_once(store: &mut Store, backend: &dyn StorageBackend) -> Result<Sync
         }
     }
 
-    // Reload synchronized channel map (id -> (slug, remote_id)).
+    // Reload synchronized channel map (remote_id -> (channel_id, slug)).
     let channels_after = store.list_channels_sync()?;
-    let mut remote_folder_to_slug: HashMap<String, String> = HashMap::new();
+    let mut remote_folder_to_channel: HashMap<String, (i64, String)> = HashMap::new();
     for ch in &channels_after {
         if let Some(ref rid) = ch.remote_id {
-            remote_folder_to_slug.insert(rid.clone(), ch.slug.clone());
+            remote_folder_to_channel.insert(rid.clone(), (ch.id, ch.slug.clone()));
         }
     }
 
     // 3. Gather current remote files across active and pending-tombstone channel folders
     // (including pending-tombstone folders lets merged channel images move out cleanly).
-    let mut folder_ids_to_scan: HashSet<String> = remote_folder_to_slug.keys().cloned().collect();
+    let mut folder_ids_to_scan: HashSet<String> =
+        remote_folder_to_channel.keys().cloned().collect();
     folder_ids_to_scan.extend(pending_folder_ids.iter().cloned());
 
     let mut remote_files_by_id: HashMap<String, RemoteFile> = HashMap::new();
@@ -599,9 +640,19 @@ pub fn sync_once(store: &mut Store, backend: &dyn StorageBackend) -> Result<Sync
 
     // 4. Push unsynced local images, propagate renames/moves, and mirror remote deletions.
     let local_images = store.list_images_sync()?;
+    let mut claimed_remote_ids: HashSet<String> = local_images
+        .iter()
+        .filter_map(|img| img.remote_id.clone())
+        .collect();
     let mut local_remote_ids: HashSet<String> = HashSet::new();
 
     for img in &local_images {
+        if unavailable_channels.contains(&img.channel_id) {
+            if let Some(ref rid) = img.remote_id {
+                local_remote_ids.insert(rid.clone());
+            }
+            continue;
+        }
         let Some(ref target_folder) = img.channel_remote_id else {
             continue;
         };
@@ -627,10 +678,13 @@ pub fn sync_once(store: &mut Store, backend: &dyn StorageBackend) -> Result<Sync
             continue;
         }
 
-        // Unsynced local file: link if exact filename already exists in remote folder, else upload.
+        // Unsynced local file: link if exact filename already exists unclaimed in remote folder, else upload.
         let key = (target_folder.clone(), img.filename.clone());
-        if let Some(existing) = remote_files_by_key.get(&key) {
+        if let Some(existing) = remote_files_by_key.get(&key)
+            && !claimed_remote_ids.contains(&existing.remote_id)
+        {
             store.set_image_remote_id(img.id, &existing.remote_id)?;
+            claimed_remote_ids.insert(existing.remote_id.clone());
             local_remote_ids.insert(existing.remote_id.clone());
             report.linked += 1;
         } else {
@@ -645,6 +699,7 @@ pub fn sync_once(store: &mut Store, backend: &dyn StorageBackend) -> Result<Sync
                 &local_abs,
             )?;
             store.set_image_remote_id(img.id, &uploaded.remote_id)?;
+            claimed_remote_ids.insert(uploaded.remote_id.clone());
             local_remote_ids.insert(uploaded.remote_id);
             report.uploaded += 1;
         }
@@ -660,9 +715,12 @@ pub fn sync_once(store: &mut Store, backend: &dyn StorageBackend) -> Result<Sync
         if !looks_like_image(&rf.mime_type, &rf.filename) {
             continue;
         }
-        let Some(slug) = remote_folder_to_slug.get(&rf.channel_remote_id) else {
+        let Some((channel_id, slug)) = remote_folder_to_channel.get(&rf.channel_remote_id) else {
             continue;
         };
+        if unavailable_channels.contains(channel_id) {
+            continue;
+        }
         let bytes = backend.download_file(&rf.remote_id)?;
         store.ingest_remote_bytes(slug, &rf.filename, &bytes, &rf.remote_id, None)?;
         report.downloaded += 1;
@@ -917,5 +975,189 @@ mod tests {
         assert_eq!(remote_mono_after.len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linked_folder_two_way_sync_uploads_downloads_mirrors_deletes_and_handles_missing_dir() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("koma-folder-sync-{nanos}"));
+        let folder = std::env::temp_dir().join(format!("koma-folder-pc-{nanos}"));
+        let moved_away = std::env::temp_dir().join(format!("koma-folder-unmounted-{nanos}"));
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let png = sample_png();
+        std::fs::write(folder.join("from_pc.png"), &png).unwrap();
+
+        let mut store = Store::open(root.clone()).unwrap();
+        let backend = FakeBackend::new();
+
+        // 1. Link PC folder and sync -> existing file uploads with original filename.
+        let (ch, _, scan) = store.link_folder_channel(&folder).unwrap();
+        assert_eq!(scan.added, 1);
+        let r1 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r1.uploaded, 1);
+
+        // 2. Remote upload from phone -> automatically downloads directly into the PC folder.
+        let remote_phone_id =
+            backend.seed_remote_image(&ch.slug, "from_phone.png", png.clone());
+        let r2 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r2.downloaded, 1);
+        assert!(folder.join("from_phone.png").is_file());
+
+        // 3. Immediate follow-up sync is completely idle (no echo re-upload loop).
+        let r3 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r3, SyncReport::default());
+
+        // 4. Deleting a file in the PC folder propagates deletion to remote.
+        std::fs::remove_file(folder.join("from_pc.png")).unwrap();
+        let r4 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r4.folder_removed, 1);
+        assert_eq!(r4.deleted_remote, 1);
+
+        // 5. Deleting a file on the phone/Drive removes it from the PC folder.
+        backend.delete_item(&remote_phone_id).unwrap();
+        let r5 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r5.deleted_local, 1);
+        assert!(!folder.join("from_phone.png").exists());
+
+        // 6. Saving a new file into the PC folder auto-uploads on next sync.
+        std::fs::write(folder.join("safe.png"), &png).unwrap();
+        let r6 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r6.folder_added, 1);
+        assert_eq!(r6.uploaded, 1);
+
+        // 7. Temporarily missing/unmounted folder must NOT delete remote or local records.
+        std::fs::rename(&folder, &moved_away).unwrap();
+        let r7 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r7, SyncReport::default());
+        let remote_dir = backend.ensure_channel_folder(&ch.slug).unwrap();
+        assert_eq!(backend.list_files(&remote_dir).unwrap().len(), 1);
+        assert_eq!(store.list_images(Some(ch.id)).unwrap().len(), 1);
+
+        // Restoring the folder resumes cleanly.
+        std::fs::rename(&moved_away, &folder).unwrap();
+        let r8 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r8, SyncReport::default());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn unlink_then_relink_before_sync_preserves_pc_files_and_relative_paths_sync() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("koma-folder-relink-{nanos}"));
+        let pc = base.join("walls");
+        std::fs::create_dir_all(&pc).unwrap();
+        let png = sample_png();
+        std::fs::write(pc.join("photo.png"), &png).unwrap();
+
+        let mut store = Store::open(base.join("root")).unwrap();
+        let backend = FakeBackend::new();
+
+        // Unlink and immediately re-link before sync flushes the folder tombstone.
+        let (ch, _, _) = store.link_folder_channel(&pc).unwrap();
+        assert_eq!(sync_once(&mut store, &backend).unwrap().uploaded, 1);
+        store.delete_channel(ch.id).unwrap();
+        let (relinked, _, _) = store.link_folder_channel(&pc).unwrap();
+        let pass1 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(pass1.deleted_remote, 1);
+        assert_eq!(pass1.uploaded, 1);
+        let pass2 = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(pass2, SyncReport::default());
+        assert!(pc.join("photo.png").is_file());
+        assert_eq!(store.list_images(Some(relinked.id)).unwrap().len(), 1);
+
+        // Relative path passed directly to link_folder_channel normalizes and uploads cleanly.
+        let rel = PathBuf::from(format!("target/koma-rel-test-{nanos}"));
+        std::fs::create_dir_all(&rel).unwrap();
+        std::fs::write(rel.join("rel.png"), &png).unwrap();
+        store.link_folder_channel(&rel).unwrap();
+        let r_rel = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r_rel.uploaded, 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&rel);
+    }
+
+    #[test]
+    fn link_existing_channel_moves_images_preserves_sync_and_merges_folder_contents() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("koma-link-existing-{nanos}"));
+        let pc = base.join("my_refs");
+        std::fs::create_dir_all(&pc).unwrap();
+
+        let make_png = |rgba: [u8; 4]| {
+            let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(24, 18, Rgba(rgba));
+            let mut buf = Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            buf.into_inner()
+        };
+        let png1 = make_png([10, 20, 30, 255]);
+        let png2 = make_png([40, 50, 60, 255]);
+        let png3 = make_png([70, 80, 90, 255]);
+        let png3_other = make_png([200, 10, 10, 255]);
+        let png4 = make_png([100, 110, 120, 255]);
+        let png_new = make_png([130, 140, 150, 255]);
+
+        let mut store = Store::open(base.join("root")).unwrap();
+        let backend = FakeBackend::new();
+
+        // 1. Existing channel #refs already has 4 synced images in koma's internal media dir.
+        let img1 = store.ingest_bytes("refs", &png1, Some(1000)).unwrap();
+        let img2 = store.ingest_bytes("refs", &png2, Some(2000)).unwrap();
+        let img3 = store.ingest_bytes("refs", &png3, Some(3000)).unwrap();
+        let img4 = store.ingest_bytes("refs", &png4, Some(4000)).unwrap();
+        assert_eq!(sync_once(&mut store, &backend).unwrap().uploaded, 4);
+
+        // 2. Target PC folder already has:
+        // - img1's exact bytes under its original filename ("original_art.png") -> must match, no dup!
+        // - img2's exact bytes under the same filename ("refs_0002.png") -> must match, no dup!
+        // - DIFFERENT bytes under img3's filename ("refs_0003.png") -> must keep both (dedup suffix)!
+        // - brand new image ("existing_pc.png") -> must import and upload!
+        std::fs::write(pc.join("original_art.png"), &png1).unwrap();
+        std::fs::write(pc.join(&img2.filename), &png2).unwrap();
+        std::fs::write(pc.join(&img3.filename), &png3_other).unwrap();
+        std::fs::write(pc.join("existing_pc.png"), &png_new).unwrap();
+
+        // 3. Link existing #refs to pc folder.
+        let (linked, moved, scan) = store
+            .link_existing_channel_to_folder(img1.channel_id, &pc)
+            .unwrap();
+        assert_eq!(moved, 2); // only img3 (different bytes) and img4 (not in folder) moved
+        assert_eq!(scan.added, 2); // png3_other at refs_0003.png + existing_pc.png
+        assert_eq!(linked.image_count, 6);
+        assert!(!pc.join(&img1.filename).exists()); // img1 matched original_art.png, NOT duplicated!
+        assert!(pc.join("original_art.png").is_file());
+        assert!(pc.join(&img2.filename).is_file());
+        assert!(!pc.join("refs_0002 (1).png").exists()); // img2 matched in place, NOT duplicated!
+        assert!(pc.join(&img3.filename).is_file());
+        assert!(pc.join("refs_0003 (1).png").is_file());
+        assert!(pc.join(&img4.filename).is_file());
+        assert!(pc.join("existing_pc.png").is_file());
+        assert!(!base.join("root/media/refs").exists());
+
+        // Reject linking the same folder to a second channel.
+        let other = store.create_channel("other").unwrap();
+        assert!(store.link_existing_channel_to_folder(other.id, &pc).is_err());
+
+        // 4. Sync updates the 2 renamed remote filenames (img1 -> original_art.png, img3 -> refs_0003 (1).png)
+        // and uploads the 2 genuinely new PC files without re-uploading any of the 4 existing synced images.
+        let r_sync = sync_once(&mut store, &backend).unwrap();
+        assert_eq!(r_sync.updated, 2);
+        assert_eq!(r_sync.uploaded, 2);
+        assert_eq!(r_sync.downloaded, 0);
+        assert_eq!(sync_once(&mut store, &backend).unwrap(), SyncReport::default());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

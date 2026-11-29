@@ -5,7 +5,7 @@ mod media_util;
 mod switcher;
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -15,7 +15,9 @@ use libadwaita::prelude::*;
 
 use crate::storage::gdrive::{self, GDriveClientConfig, TransferFile};
 use crate::storage::sync::{SyncEvent, SyncHandle, SyncStatus, TransferBucket};
-use crate::store::{Channel, ChannelSort, ImageRecord, ImageSort, Store, default_data_dir};
+use crate::store::{
+    Channel, ChannelSort, ImageRecord, ImageSort, Store, default_data_dir, is_ignored_folder_entry,
+};
 use crate::ui::grid::{GridCanvas, NavDir};
 use crate::ui::inspector::InspectorPane;
 use crate::ui::lightbox::LightboxView;
@@ -81,6 +83,7 @@ struct AppCtx {
 
     // Topbar widgets
     title_hash: gtk4::Label,
+    title_folder_icon: gtk4::Image,
     title_name: gtk4::Label,
     title_sub: gtk4::Label,
     upload_btn: gtk4::Button,
@@ -93,8 +96,11 @@ struct AppCtx {
     batch_revealer: gtk4::Revealer,
     batch_count_label: gtk4::Label,
 
-    // Keep FileMonitor alive for the lifetime of the window so live gtk.css reloads work.
+    // Keep FileMonitors alive for the lifetime of the window so live gtk.css and folder reloads work.
     _theme_monitor: Option<gio::FileMonitor>,
+    folder_monitors: RefCell<Vec<(i64, String, gio::FileMonitor)>>,
+    unavailable_folder_ids: RefCell<Vec<i64>>,
+    folder_scan_scheduled: Cell<bool>,
 
     // Child views
     grid_canvas: RefCell<Option<Rc<GridCanvas>>>,
@@ -183,8 +189,154 @@ impl AppCtx {
         }
 
         *self.channels.borrow_mut() = channels;
+        self.sync_folder_monitors();
         self.rebuild_sidebar();
         self.reload_images_with_scroll(true);
+    }
+
+    fn sync_folder_monitors(self: &Rc<Self>) {
+        let mut desired: Vec<(i64, String)> = Vec::new();
+        let mut unavailable: Vec<i64> = Vec::new();
+        for ch in self.channels.borrow().iter() {
+            let Some(ref dir) = ch.local_dir else {
+                continue;
+            };
+            if Path::new(dir).is_dir() {
+                desired.push((ch.id, dir.clone()));
+            } else {
+                unavailable.push(ch.id);
+            }
+        }
+        *self.unavailable_folder_ids.borrow_mut() = unavailable;
+
+        let same = {
+            let current = self.folder_monitors.borrow();
+            current.len() == desired.len()
+                && current
+                    .iter()
+                    .zip(desired.iter())
+                    .all(|((cid, cdir, _), (did, ddir))| cid == did && cdir == ddir)
+        };
+        if same {
+            return;
+        }
+
+        let mut next = Vec::with_capacity(desired.len());
+        for (cid, dir) in desired {
+            let file = gio::File::for_path(&dir);
+            let Ok(monitor) =
+                file.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+            else {
+                continue;
+            };
+            let weak_ctx = Rc::downgrade(self);
+            monitor.connect_changed(move |_, changed_file, other_file, event| {
+                if event == gio::FileMonitorEvent::Unmounted {
+                    if let Some(ctx) = weak_ctx.upgrade() {
+                        ctx.reload_all();
+                    }
+                    return;
+                }
+                if !matches!(
+                    event,
+                    gio::FileMonitorEvent::Created
+                        | gio::FileMonitorEvent::Changed
+                        | gio::FileMonitorEvent::ChangesDoneHint
+                        | gio::FileMonitorEvent::MovedIn
+                        | gio::FileMonitorEvent::Deleted
+                        | gio::FileMonitorEvent::MovedOut
+                        | gio::FileMonitorEvent::Renamed
+                ) {
+                    return;
+                }
+                let primary_ignored = changed_file
+                    .basename()
+                    .and_then(|n| n.to_str().map(is_ignored_folder_entry))
+                    .unwrap_or(false);
+                let other_ignored = other_file
+                    .and_then(|f| f.basename())
+                    .and_then(|n| n.to_str().map(is_ignored_folder_entry))
+                    .unwrap_or(true);
+                if primary_ignored && other_ignored {
+                    return;
+                }
+                if let Some(ctx) = weak_ctx.upgrade() {
+                    ctx.schedule_folder_reconcile();
+                }
+            });
+            next.push((cid, dir, monitor));
+        }
+        *self.folder_monitors.borrow_mut() = next;
+    }
+
+    fn schedule_folder_reconcile(self: &Rc<Self>) {
+        if self.folder_scan_scheduled.replace(true) {
+            return;
+        }
+        let weak_ctx = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(450), move || {
+            let Some(ctx) = weak_ctx.upgrade() else {
+                return;
+            };
+            ctx.folder_scan_scheduled.set(false);
+            let res = ctx.store.borrow_mut().reconcile_all_linked_folders();
+            if let Ok(report) = res
+                && report.had_changes()
+            {
+                ctx.reload_all();
+                ctx.sync.trigger_sync();
+            }
+        });
+    }
+
+    fn finish_folder_link(self: &Rc<Self>, ch: Channel, moved: usize, added: usize) {
+        self.active_view.set(ActiveView::Channel(ch.id));
+        self.reload_all();
+        let msg = match (moved, added) {
+            (m, a) if m > 0 && a > 0 => {
+                format!("Linked #{} ({m} moved to folder, {a} added)", ch.slug)
+            }
+            (m, 0) if m > 0 => format!("Linked #{} ({m} image(s) moved to folder)", ch.slug),
+            (0, a) if a > 0 => format!("Linked #{} ({a} image(s) added)", ch.slug),
+            _ => format!("Linked #{}", ch.slug),
+        };
+        self.toast(&msg);
+    }
+
+    fn open_link_folder_dialog(self: &Rc<Self>) {
+        let dialog = gtk4::FileDialog::builder()
+            .title("Pick Folder for Channel")
+            .build();
+        let ctx = self.clone();
+        dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            let Ok(file) = res else { return };
+            let Some(path) = file.path() else { return };
+            ctx.toast("Linking folder...");
+            ctx.sync.link_folder(None, path);
+        });
+    }
+
+    fn open_link_existing_channel_dialog(self: &Rc<Self>, ch: Channel) {
+        let dialog = gtk4::FileDialog::builder()
+            .title(format!("Link Folder to #{}", ch.slug))
+            .build();
+        let ctx = self.clone();
+        dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            let Ok(file) = res else { return };
+            let Some(path) = file.path() else { return };
+            ctx.toast(&format!("Linking #{}...", ch.slug));
+            ctx.sync.link_folder(Some(ch.id), path);
+        });
+    }
+
+    fn open_local_folder(&self, dir: &str) {
+        let path = Path::new(dir);
+        if !path.is_dir() {
+            self.toast(&format!("Folder unavailable: {dir}"));
+            return;
+        }
+        let launcher = gtk4::FileLauncher::new(Some(&gio::File::for_path(path)));
+        launcher.launch(Some(&self.window), gio::Cancellable::NONE, |_| {});
     }
 
     fn reorder_channel_drop(self: &Rc<Self>, dragged_id: i64, target_id: i64) {
@@ -247,11 +399,21 @@ impl AppCtx {
             row_box.set_margin_start(10);
             row_box.set_margin_end(9);
 
-            let hash = gtk4::Label::builder()
-                .label("#")
-                .css_classes(["koma-channel-hash"])
-                .build();
-            row_box.append(&hash);
+            if let Some(ref dir) = ch.local_dir {
+                let folder_ico = gtk4::Image::from_icon_name("folder-symbolic");
+                folder_ico.set_pixel_size(12);
+                folder_ico.add_css_class("koma-channel-hash");
+                if !Path::new(dir).is_dir() {
+                    folder_ico.set_opacity(0.4);
+                }
+                row_box.append(&folder_ico);
+            } else {
+                let hash = gtk4::Label::builder()
+                    .label("#")
+                    .css_classes(["koma-channel-hash"])
+                    .build();
+                row_box.append(&hash);
+            }
 
             if editing_id == Some(ch.id) {
                 let entry = gtk4::Entry::builder()
@@ -337,6 +499,14 @@ impl AppCtx {
 
             let row = gtk4::ListBoxRow::builder().child(&row_box).build();
             row.set_widget_name(&ch.id.to_string());
+            if let Some(ref dir) = ch.local_dir {
+                let tip = if Path::new(dir).is_dir() {
+                    format!("Linked folder: {dir}")
+                } else {
+                    format!("Linked folder unavailable: {dir}")
+                };
+                row.set_tooltip_text(Some(&tip));
+            }
 
             // Drag-and-drop channel reordering
             let drag = gtk4::DragSource::builder()
@@ -411,7 +581,7 @@ impl AppCtx {
             ImageSort::Newest => "",
             ImageSort::Oldest => " · Oldest",
         };
-        let (channel_id, title, sub, is_home) = match active {
+        let (channel_id, title, sub, is_home, linked_dir) = match active {
             ActiveView::Home | ActiveView::Throwaway | ActiveView::Files => {
                 let total: i64 = self.channels.borrow().iter().map(|c| c.image_count).sum();
                 (
@@ -419,23 +589,42 @@ impl AppCtx {
                     "Home".to_string(),
                     format!("{}{sort_tag}", format_int(total)),
                     true,
+                    None,
                 )
             }
             ActiveView::Channel(id) => {
                 let ch = self.channels.borrow().iter().find(|c| c.id == id).cloned();
                 match ch {
-                    Some(c) => (
-                        Some(c.id),
-                        c.slug.clone(),
-                        format!("{}{sort_tag}", format_int(c.image_count)),
-                        false,
+                    Some(c) => {
+                        let missing_tag = match c.local_dir.as_deref() {
+                            Some(dir) if !Path::new(dir).is_dir() => " · unavailable",
+                            _ => "",
+                        };
+                        (
+                            Some(c.id),
+                            c.slug.clone(),
+                            format!("{}{sort_tag}{missing_tag}", format_int(c.image_count)),
+                            false,
+                            c.local_dir,
+                        )
+                    }
+                    None => (
+                        None,
+                        "Home".to_string(),
+                        format!("Recent{sort_tag}"),
+                        true,
+                        None,
                     ),
-                    None => (None, "Home".to_string(), format!("Recent{sort_tag}"), true),
                 }
             }
         };
 
-        self.title_hash.set_visible(!is_home);
+        let is_linked = linked_dir.is_some();
+        self.title_hash.set_visible(!is_home && !is_linked);
+        self.title_folder_icon.set_visible(!is_home && is_linked);
+        self.title_folder_icon
+            .set_tooltip_text(linked_dir.as_deref());
+        self.title_name.set_tooltip_text(linked_dir.as_deref());
         self.title_name.set_label(&title);
         self.title_sub.set_label(&sub);
         self.upload_btn.set_sensitive(!is_home);
@@ -943,11 +1132,34 @@ impl AppCtx {
         } else {
             format!("Delete {} images?", ids.len())
         };
+        let touches_linked_folder = {
+            let chs = self.channels.borrow();
+            let is_linked_ch = |cid: i64| {
+                chs.iter()
+                    .any(|c| c.id == cid && c.local_dir.is_some())
+            };
+            self.active_channel().is_some_and(|c| c.local_dir.is_some())
+                || self
+                    .selected_images
+                    .borrow()
+                    .iter()
+                    .any(|r| ids.contains(&r.id) && is_linked_ch(r.channel_id))
+                || self
+                    .focused_image
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|r| ids.contains(&r.id) && is_linked_ch(r.channel_id))
+        };
+        let body = if touches_linked_folder {
+            "Deletes the selected file(s) from your PC folder and trashes them in Google Drive on next sync."
+        } else {
+            "Removes the selected file(s) from koma and trashes them in Google Drive on next sync."
+        };
         let ctx = self.clone();
         present_confirm_dialog(
             &self.window,
             &heading,
-            "Removes the selected file(s) from koma and trashes them in Google Drive on next sync.",
+            body,
             "Delete",
             move || {
                 let res = ctx.store.borrow_mut().delete_images(&ids);
@@ -1074,23 +1286,70 @@ impl AppCtx {
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
 
         let box_menu = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        box_menu.set_size_request(156, -1);
+        box_menu.set_size_request(164, -1);
+
+        if let Some(ref dir) = ch.local_dir {
+            let open_btn = gtk4::Button::builder()
+                .label("Open folder")
+                .css_classes(["flat", "koma-menu-item"])
+                .build();
+            let pop_o = popover.clone();
+            let ctx_o = self.clone();
+            let dir_owned = dir.clone();
+            open_btn.connect_clicked(move |_| {
+                pop_o.popdown();
+                ctx_o.open_local_folder(&dir_owned);
+            });
+            box_menu.append(&open_btn);
+        }
 
         let rename_btn = gtk4::Button::builder()
             .label("Rename  (F2)")
             .css_classes(["flat", "koma-menu-item"])
             .build();
-        let merge_btn = gtk4::Button::builder()
-            .label("Merge into...")
-            .css_classes(["flat", "koma-menu-item"])
-            .build();
+        box_menu.append(&rename_btn);
+
+        if ch.local_dir.is_none() {
+            let link_btn = gtk4::Button::builder()
+                .label("Link PC folder...")
+                .css_classes(["flat", "koma-menu-item"])
+                .build();
+            let pop_l = popover.clone();
+            let ctx_l = self.clone();
+            let ch_l = ch.clone();
+            link_btn.connect_clicked(move |_| {
+                pop_l.popdown();
+                let ctx_idle = ctx_l.clone();
+                let ch_idle = ch_l.clone();
+                glib::idle_add_local_once(move || {
+                    ctx_idle.open_link_existing_channel_dialog(ch_idle);
+                });
+            });
+            box_menu.append(&link_btn);
+
+            let merge_btn = gtk4::Button::builder()
+                .label("Merge into...")
+                .css_classes(["flat", "koma-menu-item"])
+                .build();
+            let pop_m = popover.clone();
+            let ctx_m = self.clone();
+            let ch_m = ch.clone();
+            merge_btn.connect_clicked(move |_| {
+                pop_m.popdown();
+                ctx_m.prompt_merge_channel(ch_m.clone());
+            });
+            box_menu.append(&merge_btn);
+        }
+
+        let delete_label = if ch.local_dir.is_some() {
+            "Unlink folder"
+        } else {
+            "Delete channel"
+        };
         let delete_btn = gtk4::Button::builder()
-            .label("Delete channel")
+            .label(delete_label)
             .css_classes(["flat", "koma-menu-item", "destructive-action"])
             .build();
-
-        box_menu.append(&rename_btn);
-        box_menu.append(&merge_btn);
         box_menu.append(&delete_btn);
         popover.set_child(Some(&box_menu));
 
@@ -1101,14 +1360,6 @@ impl AppCtx {
         rename_btn.connect_clicked(move |_| {
             pr_click.set(true);
             pop_r.popdown();
-        });
-
-        let pop_m = popover.clone();
-        let ctx_m = self.clone();
-        let ch_m = ch.clone();
-        merge_btn.connect_clicked(move |_| {
-            pop_m.popdown();
-            ctx_m.prompt_merge_channel(ch_m.clone());
         });
 
         let pop_d = popover.clone();
@@ -1168,21 +1419,38 @@ impl AppCtx {
     }
 
     fn prompt_delete_channel(self: &Rc<Self>, ch: Channel) {
-        let body = format!(
-            "Removes #{} and its {} image(s) from koma.",
-            ch.slug, ch.image_count
-        );
+        let (heading, body, confirm_label, toast_verb) = if let Some(ref dir) = ch.local_dir {
+            (
+                format!("Unlink #{}?", ch.slug),
+                format!(
+                    "Stops syncing this folder and removes #{} from koma and Google Drive. Files in {dir} on your PC are not deleted.",
+                    ch.slug
+                ),
+                "Unlink",
+                "Unlinked",
+            )
+        } else {
+            (
+                format!("Delete #{}?", ch.slug),
+                format!(
+                    "Removes #{} and its {} image(s) from koma.",
+                    ch.slug, ch.image_count
+                ),
+                "Delete",
+                "Deleted",
+            )
+        };
         let ctx = self.clone();
         present_confirm_dialog(
             &self.window,
-            &format!("Delete #{}?", ch.slug),
+            &heading,
             &body,
-            "Delete",
+            confirm_label,
             move || {
                 let res = ctx.store.borrow_mut().delete_channel(ch.id);
                 match res {
                     Ok(()) => {
-                        ctx.toast(&format!("Deleted #{}", ch.slug));
+                        ctx.toast(&format!("{toast_verb} #{}", ch.slug));
                         ctx.reload_all();
                         ctx.sync.trigger_sync();
                     }
@@ -1464,6 +1732,11 @@ pub fn build_ui(app: &adw::Application) {
         .css_classes(["flat", "koma-ghost-btn"])
         .tooltip_text("Sort channels (or drag to reorder)")
         .build();
+    let link_folder_btn = gtk4::Button::builder()
+        .icon_name("folder-new-symbolic")
+        .css_classes(["flat", "koma-ghost-btn"])
+        .tooltip_text("Link PC folder as channel")
+        .build();
     let new_ch_btn = gtk4::Button::builder()
         .icon_name("list-add-symbolic")
         .css_classes(["flat", "koma-ghost-btn"])
@@ -1471,6 +1744,7 @@ pub fn build_ui(app: &adw::Application) {
         .build();
     ch_header.append(&ch_toggle);
     ch_header.append(&ch_sort_btn);
+    ch_header.append(&link_folder_btn);
     ch_header.append(&new_ch_btn);
     sidebar.append(&ch_header);
 
@@ -1546,6 +1820,12 @@ pub fn build_ui(app: &adw::Application) {
         .label("#")
         .css_classes(["koma-channel-title", "koma-channel-hash"])
         .build();
+    let title_folder_icon = gtk4::Image::builder()
+        .icon_name("folder-symbolic")
+        .pixel_size(14)
+        .visible(false)
+        .css_classes(["koma-channel-hash"])
+        .build();
     let title_name = gtk4::Label::builder()
         .xalign(0.0)
         .ellipsize(gtk4::pango::EllipsizeMode::End)
@@ -1557,6 +1837,7 @@ pub fn build_ui(app: &adw::Application) {
         .css_classes(["koma-title-count"])
         .build();
     title_row.append(&title_hash);
+    title_row.append(&title_folder_icon);
     title_row.append(&title_name);
     title_row.append(&title_sub);
 
@@ -1856,6 +2137,7 @@ pub fn build_ui(app: &adw::Application) {
         ch_chevron,
         footer_count,
         title_hash,
+        title_folder_icon,
         title_name,
         title_sub,
         upload_btn: upload_btn.clone(),
@@ -1866,6 +2148,9 @@ pub fn build_ui(app: &adw::Application) {
         batch_revealer,
         batch_count_label,
         _theme_monitor: theme_monitor,
+        folder_monitors: RefCell::new(Vec::new()),
+        unavailable_folder_ids: RefCell::new(Vec::new()),
+        folder_scan_scheduled: Cell::new(false),
         grid_canvas: RefCell::new(None),
         inspector: RefCell::new(None),
         lightbox: RefCell::new(None),
@@ -2074,6 +2359,9 @@ pub fn build_ui(app: &adw::Application) {
     ch_sort_btn.connect_clicked(move |_| {
         show_channel_sort_popover(&ch_sort_anchor, &c);
     });
+
+    let c = ctx.clone();
+    link_folder_btn.connect_clicked(move |_| c.open_link_folder_dialog());
 
     let c = ctx.clone();
     new_ch_btn.connect_clicked(move |_| c.begin_inline_create_channel());
@@ -2485,6 +2773,23 @@ pub fn build_ui(app: &adw::Application) {
         };
         let ticks = poll_ticks.get().wrapping_add(1);
         poll_ticks.set(ticks);
+        // Detect linked folders going offline or coming back online (e.g. remounted drive).
+        if ticks % 12 == 0 {
+            let now_unavailable: Vec<i64> = ctx
+                .channels
+                .borrow()
+                .iter()
+                .filter_map(|c| {
+                    let dir = c.local_dir.as_ref()?;
+                    (!Path::new(dir).is_dir()).then_some(c.id)
+                })
+                .collect();
+            if now_unavailable != *ctx.unavailable_folder_ids.borrow() {
+                let _ = ctx.store.borrow_mut().reconcile_all_linked_folders();
+                ctx.reload_all();
+                ctx.sync.trigger_sync();
+            }
+        }
         // Auto-refresh Throwaway every 5s while actively viewing it so files cleared on phone disappear live.
         if ticks % 20 == 0
             && ctx.active_view.get() == ActiveView::Throwaway
@@ -2531,11 +2836,18 @@ pub fn build_ui(app: &adw::Application) {
                     }
                 }
                 SyncEvent::TransferToast(msg) => ctx.toast(&msg),
+                SyncEvent::FolderLinked(Ok((ch, moved, added))) => {
+                    ctx.finish_folder_link(ch, moved, added);
+                }
+                SyncEvent::FolderLinked(Err(e)) => {
+                    ctx.toast(&format!("Could not link folder: {e}"));
+                }
             }
         }
         glib::ControlFlow::Continue
     });
 
+    let _ = ctx.store.borrow_mut().reconcile_all_linked_folders();
     ctx.reload_all();
     let start_view = match ctx.store.borrow().get_setting("start_view").as_deref() {
         Some("throwaway") => Some(ActiveView::Throwaway),

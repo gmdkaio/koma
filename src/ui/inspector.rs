@@ -353,8 +353,18 @@ impl InspectorPane {
             format_bytes(rec.size_bytes)
         ));
         self.added_val.set_label(&format_timestamp(rec.created_at));
-        self.storage_val
-            .set_label(&format!("koma/{}/", rec.channel_slug));
+        let linked_dir = channels
+            .iter()
+            .find(|c| c.id == rec.channel_id)
+            .and_then(|c| c.local_dir.as_deref());
+        if let Some(dir) = linked_dir {
+            self.storage_val.set_label(dir);
+            self.storage_val.set_tooltip_text(Some(dir));
+        } else {
+            self.storage_val
+                .set_label(&format!("koma/{}/", rec.channel_slug));
+            self.storage_val.set_tooltip_text(None);
+        }
 
         while let Some(child) = self.quick_move_box.first_child() {
             self.quick_move_box.remove(&child);
