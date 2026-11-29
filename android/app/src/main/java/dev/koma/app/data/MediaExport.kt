@@ -14,39 +14,88 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 object MediaExport {
+    private fun galleryRelativePath(subfolder: String?): String {
+        val clean = subfolder
+            ?.replace('/', '_')
+            ?.replace('\\', '_')
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != "." && it != ".." }
+        return if (clean != null) {
+            "${Environment.DIRECTORY_PICTURES}/koma/$clean"
+        } else {
+            "${Environment.DIRECTORY_PICTURES}/koma"
+        }
+    }
+
+    suspend fun imageExistsInGalleryFolder(
+        context: Context,
+        subfolder: String,
+        filename: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val relPath = galleryRelativePath(subfolder)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val selection =
+                "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND ${MediaStore.Images.Media.RELATIVE_PATH} = ?"
+            val args = arrayOf(filename, "$relPath/")
+            runCatching {
+                context.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Images.Media._ID),
+                    selection,
+                    args,
+                    null,
+                )?.use { cursor -> cursor.moveToFirst() } ?: false
+            }.getOrDefault(false)
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                relPath.removePrefix("${Environment.DIRECTORY_PICTURES}/"),
+            )
+            File(dir, filename).isFile
+        }
+    }
+
     suspend fun saveImagesToGallery(
         context: Context,
         items: List<Pair<DriveImage, File>>,
+        subfolder: String? = null,
     ): Int = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
+        val relPath = galleryRelativePath(subfolder)
         var saved = 0
         for ((image, file) in items) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, image.filename)
-                put(MediaStore.Images.Media.MIME_TYPE, image.mimeType.ifBlank { "image/png" })
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(
-                        MediaStore.Images.Media.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_PICTURES}/koma"
-                    )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, image.filename)
+                    put(MediaStore.Images.Media.MIME_TYPE, image.mimeType.ifBlank { "image/png" })
+                    put(MediaStore.Images.Media.RELATIVE_PATH, relPath)
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
-            }
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: continue
-            try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { input -> input.copyTo(out) }
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: continue
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { input -> input.copyTo(out) }
+                    }
                     val done = ContentValues().apply {
                         put(MediaStore.Images.Media.IS_PENDING, 0)
                     }
                     resolver.update(uri, done, null, null)
+                    saved++
+                } catch (_: Throwable) {
+                    resolver.delete(uri, null, null)
                 }
-                saved++
-            } catch (_: Throwable) {
-                resolver.delete(uri, null, null)
+            } else {
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    val dir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                        relPath.removePrefix("${Environment.DIRECTORY_PICTURES}/"),
+                    ).apply { mkdirs() }
+                    file.copyTo(File(dir, image.filename), overwrite = true)
+                    saved++
+                }
             }
         }
         saved

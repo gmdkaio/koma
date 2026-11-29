@@ -43,6 +43,20 @@ class AuthManager(
         prefs.edit().putBoolean(KEY_CHANNELS_COLLAPSED, collapsed).apply()
     }
 
+    fun loadAutoSaveChannels(): Set<String> =
+        prefs.getStringSet(KEY_AUTO_SAVE_CHANNELS, emptySet())?.toSet() ?: emptySet()
+
+    fun saveAutoSaveChannels(ids: Set<String>) {
+        prefs.edit().putStringSet(KEY_AUTO_SAVE_CHANNELS, ids.toSet()).apply()
+    }
+
+    fun loadAutoSavedImageIds(): Set<String> =
+        prefs.getStringSet(KEY_AUTO_SAVED_IMAGES, emptySet())?.toSet() ?: emptySet()
+
+    fun saveAutoSavedImageIds(ids: Set<String>) {
+        prefs.edit().putStringSet(KEY_AUTO_SAVED_IMAGES, ids.toSet()).apply()
+    }
+
     suspend fun requestSignIn(): Result<SignInOutcome> = runCatching {
         val result = authClient.authorize(authRequest).await()
         if (result.hasResolution()) {
@@ -102,6 +116,8 @@ class AuthManager(
             .putBoolean(KEY_SIGNED_IN, false)
             .remove(KEY_ACCESS_TOKEN)
             .remove(KEY_EXPIRES_AT)
+            .remove(KEY_AUTO_SAVE_CHANNELS)
+            .remove(KEY_AUTO_SAVED_IMAGES)
             .apply()
     }
 
@@ -122,5 +138,7 @@ class AuthManager(
         private const val KEY_EXPIRES_AT = "expires_at"
         private const val KEY_THEME = "theme"
         private const val KEY_CHANNELS_COLLAPSED = "channels_collapsed"
+        private const val KEY_AUTO_SAVE_CHANNELS = "auto_save_channels"
+        private const val KEY_AUTO_SAVED_IMAGES = "auto_saved_images"
     }
 }

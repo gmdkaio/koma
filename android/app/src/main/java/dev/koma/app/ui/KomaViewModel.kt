@@ -23,12 +23,15 @@ import dev.koma.app.data.KomaTheme
 import dev.koma.app.data.MediaExport
 import dev.koma.app.data.SignInOutcome
 import dev.koma.app.data.SortOrder
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -55,6 +58,7 @@ data class KomaUiState(
     val pendingMoveIds: List<String> = emptyList(),
     val pendingDeleteIds: List<String> = emptyList(),
     val showCreateChannel: Boolean = false,
+    val autoSaveChannelIds: Set<String> = emptySet(),
 ) {
     val throwawayFiles: List<DriveTransferFile>
         get() = transferFiles.filter { it.bucket == FileBucket.THROWAWAY }
@@ -127,11 +131,14 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
         }
         .build()
 
+    private val autoSaveMutex = Mutex()
+
     private val _uiState = MutableStateFlow(
         KomaUiState(
             isSignedIn = auth.isSignedIn,
             theme = auth.loadTheme(),
             channelsCollapsed = auth.loadChannelsCollapsed(),
+            autoSaveChannelIds = auth.loadAutoSaveChannels(),
         )
     )
     val uiState: StateFlow<KomaUiState> = _uiState.asStateFlow()
@@ -208,6 +215,7 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { catalog ->
                     applyCatalog(catalog)
                     _uiState.update { it.copy(isSyncing = false) }
+                    autoSaveEnabledChannels()
                 }
                 .onFailure { err ->
                     val stillSignedIn = auth.isSignedIn
@@ -231,6 +239,74 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
         val collapsed = !_uiState.value.channelsCollapsed
         auth.saveChannelsCollapsed(collapsed)
         _uiState.update { it.copy(channelsCollapsed = collapsed) }
+    }
+
+    fun toggleChannelAutoSave(channel: DriveChannel) {
+        val current = _uiState.value.autoSaveChannelIds
+        val enable = channel.id !in current
+        val next = if (enable) current + channel.id else current - channel.id
+        auth.saveAutoSaveChannels(next)
+        _uiState.update { it.copy(autoSaveChannelIds = next) }
+        if (enable) {
+            toast("Auto-saving #${channel.slug} to Pictures/koma/${channel.slug}")
+            autoSaveEnabledChannels(onlyChannelId = channel.id)
+        } else {
+            toast("Stopped auto-saving #${channel.slug}")
+        }
+    }
+
+    private fun autoSaveEnabledChannels(onlyChannelId: String? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            autoSaveMutex.withLock {
+                val state = _uiState.value
+                val enabledIds = state.autoSaveChannelIds
+                if (enabledIds.isEmpty()) return@withLock
+                val targetChannels = state.channels.filter { ch ->
+                    ch.id in enabledIds && (onlyChannelId == null || ch.id == onlyChannelId)
+                }
+                if (targetChannels.isEmpty()) return@withLock
+
+                val savedIds = auth.loadAutoSavedImageIds().toMutableSet()
+                val app = getApplication<Application>()
+                var newlySaved = 0
+                var dirty = false
+
+                for (ch in targetChannels) {
+                    val pending = state.allImages.filter { it.channelId == ch.id && it.id !in savedIds }
+                    for (img in pending) {
+                        if (MediaExport.imageExistsInGalleryFolder(app, ch.slug, img.filename)) {
+                            savedIds.add(img.id)
+                            dirty = true
+                            continue
+                        }
+                        runCatching {
+                            val file = repo.downloadOriginal(img)
+                            val count = MediaExport.saveImagesToGallery(
+                                context = app,
+                                items = listOf(img to file),
+                                subfolder = ch.slug,
+                            )
+                            if (count > 0) {
+                                savedIds.add(img.id)
+                                newlySaved++
+                                dirty = true
+                            }
+                        }
+                    }
+                }
+                if (dirty) {
+                    auth.saveAutoSavedImageIds(savedIds)
+                }
+                if (newlySaved > 0) {
+                    val dest = if (targetChannels.size == 1) {
+                        "Pictures/koma/${targetChannels.first().slug}"
+                    } else {
+                        "Pictures/koma"
+                    }
+                    toast("Saved $newlySaved image(s) to $dest")
+                }
+            }
+        }
     }
 
     fun selectTab(tab: ActiveTab) {
@@ -461,14 +537,22 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveImagesToGallery(images: List<DriveImage>) {
         if (images.isEmpty()) return
+        val enabledIds = _uiState.value.autoSaveChannelIds
+        val singleSubfolder = images
+            .map { it.channelId to it.channelSlug }
+            .distinct()
+            .singleOrNull()
+            ?.takeIf { (cid, _) -> cid in enabledIds }
+            ?.second
         viewModelScope.launch {
             _uiState.update { it.copy(busyMessage = "Saving ${images.size} image(s) to Gallery...") }
             runCatching {
                 val files = images.map { img -> img to repo.downloadOriginal(img) }
-                MediaExport.saveImagesToGallery(getApplication(), files)
+                MediaExport.saveImagesToGallery(getApplication(), files, subfolder = singleSubfolder)
             }.onSuccess { savedCount ->
                 _uiState.update { it.copy(busyMessage = null, selectedIds = emptySet()) }
-                toast("Saved $savedCount image(s) to Pictures/koma")
+                val dest = if (singleSubfolder != null) "Pictures/koma/$singleSubfolder" else "Pictures/koma"
+                toast("Saved $savedCount image(s) to $dest")
             }.onFailure { err ->
                 _uiState.update { it.copy(busyMessage = null) }
                 toast(err.message ?: "Save failed")
@@ -643,6 +727,7 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
                 selectedIds = emptySet(),
                 viewerIndex = null,
                 activeTab = ActiveTab.Home,
+                autoSaveChannelIds = emptySet(),
             )
         }
         toast("Signed out")

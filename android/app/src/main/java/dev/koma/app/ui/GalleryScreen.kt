@@ -48,9 +48,11 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Menu
@@ -239,14 +241,18 @@ fun GalleryScreen(
                         onToggleSelectAll = viewModel::selectAllVisible,
                     )
                 } else {
+                    val activeCh = state.activeChannel
+                    val autoSaveOn = activeCh != null && activeCh.id in state.autoSaveChannelIds
                     TopGalleryBar(
-                        title = state.activeChannel?.slug ?: "Home",
-                        isChannel = state.activeChannel != null,
+                        title = activeCh?.slug ?: "Home",
+                        isChannel = activeCh != null,
+                        autoSaveEnabled = autoSaveOn,
                         count = visibleImages.size,
                         sortLabel = state.sortOrder.label,
                         isSyncing = state.isSyncing,
                         onMenu = { scope.launch { drawerState.open() } },
                         onToggleSort = viewModel::toggleSortOrder,
+                        onToggleAutoSave = activeCh?.let { ch -> { viewModel.toggleChannelAutoSave(ch) } },
                         onUpload = {
                             photoPicker.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -467,11 +473,13 @@ private fun SelectionTopBar(
 private fun TopGalleryBar(
     title: String,
     isChannel: Boolean,
+    autoSaveEnabled: Boolean,
     count: Int,
     sortLabel: String,
     isSyncing: Boolean,
     onMenu: () -> Unit,
     onToggleSort: () -> Unit,
+    onToggleAutoSave: (() -> Unit)?,
     onUpload: () -> Unit,
     onSync: () -> Unit,
 ) {
@@ -493,13 +501,24 @@ private fun TopGalleryBar(
                 Icon(Icons.Rounded.Menu, contentDescription = "Channels", tint = palette.fg)
             }
             if (isChannel) {
-                Text(
-                    text = "#",
-                    color = palette.muted,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(end = 2.dp),
-                )
+                if (autoSaveEnabled) {
+                    Icon(
+                        Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier
+                            .padding(end = 5.dp)
+                            .size(16.dp),
+                    )
+                } else {
+                    Text(
+                        text = "#",
+                        color = palette.muted,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(end = 2.dp),
+                    )
+                }
             }
             Text(
                 text = title,
@@ -538,6 +557,20 @@ private fun TopGalleryBar(
                         color = palette.fg,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+            if (onToggleAutoSave != null) {
+                IconButton(onClick = onToggleAutoSave) {
+                    Icon(
+                        imageVector = if (autoSaveEnabled) Icons.Rounded.Folder else Icons.Rounded.CreateNewFolder,
+                        contentDescription = if (autoSaveEnabled) {
+                            "Auto-saving to Pictures/koma/$title"
+                        } else {
+                            "Auto-save channel to Pictures/koma/$title"
+                        },
+                        tint = if (autoSaveEnabled) palette.accent else palette.muted,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
             }
@@ -816,6 +849,7 @@ private fun ChannelDrawer(
             ) {
                 if (!state.channelsCollapsed) items(state.channels, key = { it.id }) { ch ->
                     val selected = (state.activeTab as? ActiveTab.Channel)?.id == ch.id
+                    val autoSave = ch.id in state.autoSaveChannelIds
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -826,12 +860,23 @@ private fun ChannelDrawer(
                             .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = "#",
-                            color = palette.muted,
-                            fontSize = 14.sp,
-                            modifier = Modifier.padding(end = 6.dp),
-                        )
+                        if (autoSave) {
+                            Icon(
+                                Icons.Rounded.Folder,
+                                contentDescription = "Auto-saving to folder",
+                                tint = palette.accent,
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .size(14.dp),
+                            )
+                        } else {
+                            Text(
+                                text = "#",
+                                color = palette.muted,
+                                fontSize = 14.sp,
+                                modifier = Modifier.padding(end = 6.dp),
+                            )
+                        }
                         Text(
                             text = ch.slug,
                             color = palette.fg,
