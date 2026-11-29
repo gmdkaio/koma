@@ -42,7 +42,7 @@ On first launch, sign in with Google. koma requests only the `drive.file` scope,
 
 ## Good to know
 
-- **Personal project (`0.1.5`).** Built in Rust (GTK4 + Libadwaita) on desktop and Kotlin (Jetpack Compose) on Android. Expect rough edges.
+- **Personal project (`0.1.6`).** Built in Rust (GTK4 + Libadwaita) on desktop and Kotlin (Jetpack Compose) on Android. Expect rough edges.
 - **Google sign-in warning.** The bundled OAuth client is unverified, so Google shows a warning screen on first login. You can also build from source with your own Google Cloud Desktop OAuth JSON.
 - **Best for everyday files.** Built for images, screenshots, and small-to-medium files rather than multi-gigabyte videos.
 
