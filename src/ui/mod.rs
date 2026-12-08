@@ -722,10 +722,10 @@ impl AppCtx {
             TransferBucket::Files => self.saved_files.borrow().clone(),
         };
         self.transfer_title.set_label(bucket.label());
-        self.transfer_sub.set_label(&format!("{} file(s)", items.len()));
+        self.transfer_sub.set_label(&format!("{} item(s)", items.len()));
         self.transfer_banner.set_label(match bucket {
             TransferBucket::Throwaway => {
-                "One-shot inbox: files delete from Google Drive automatically once downloaded on either device."
+                "Files delete after download. Clipboard text stays until deleted or 1 hour."
             }
             TransferBucket::Files => {
                 "Persistent work & general files synced in Google Drive (My Drive/koma/.files)."
@@ -738,7 +738,12 @@ impl AppCtx {
 
         if items.is_empty() {
             let empty = gtk4::Label::builder()
-                .label("Drop any file here, press Ctrl+V, or click Upload.")
+                .label(match bucket {
+                    TransferBucket::Throwaway => {
+                        "Drop a file, press Ctrl+V to paste text or an image, or click Upload."
+                    }
+                    TransferBucket::Files => "Drop any file here, press Ctrl+V, or click Upload.",
+                })
                 .halign(gtk4::Align::Center)
                 .margin_top(48)
                 .css_classes(["dim-label"])
@@ -747,17 +752,27 @@ impl AppCtx {
             return;
         }
 
+        let now_secs = gdrive::now_unix_secs();
         let downloads_dir = default_downloads_dir();
         for file in items {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
             row.add_css_class("koma-transfer-row");
 
-            let ext_tag = std::path::Path::new(&file.filename)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_uppercase())
-                .filter(|s| !s.is_empty() && s.len() <= 5)
-                .unwrap_or_else(|| "FILE".to_string());
+            let is_text = bucket == TransferBucket::Throwaway && file.is_text_snippet();
+            let ext_tag = if is_text {
+                if file.is_url_snippet() {
+                    "URL".to_string()
+                } else {
+                    "TXT".to_string()
+                }
+            } else {
+                std::path::Path::new(&file.filename)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_uppercase())
+                    .filter(|s| !s.is_empty() && s.len() <= 5)
+                    .unwrap_or_else(|| "FILE".to_string())
+            };
             let badge = gtk4::Label::builder()
                 .label(&ext_tag)
                 .valign(gtk4::Align::Center)
@@ -766,14 +781,37 @@ impl AppCtx {
 
             let info = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             info.set_hexpand(true);
+            let primary_label = if is_text {
+                file.preview_text()
+                    .unwrap_or_else(|| file.filename.clone())
+            } else {
+                file.filename.clone()
+            };
             let name_lbl = gtk4::Label::builder()
-                .label(&file.filename)
+                .label(&primary_label)
                 .xalign(0.0)
-                .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+                .ellipsize(if is_text {
+                    gtk4::pango::EllipsizeMode::End
+                } else {
+                    gtk4::pango::EllipsizeMode::Middle
+                })
                 .css_classes(["koma-inspector-filename"])
                 .build();
+            let meta_text = if is_text {
+                let ttl = file
+                    .remaining_ttl_mins(now_secs)
+                    .map(|m| format!(" · expires in {m}m"))
+                    .unwrap_or_default();
+                let chars = file
+                    .inline_text()
+                    .map(|t| format!("{} chars", t.chars().count()))
+                    .unwrap_or_else(|| format_bytes(file.size_bytes));
+                format!("{chars}{ttl}")
+            } else {
+                format_bytes(file.size_bytes)
+            };
             let meta_lbl = gtk4::Label::builder()
-                .label(format_bytes(file.size_bytes))
+                .label(&meta_text)
                 .xalign(0.0)
                 .css_classes(["koma-tabular"])
                 .build();
@@ -781,7 +819,9 @@ impl AppCtx {
             info.append(&meta_lbl);
 
             let save_btn = gtk4::Button::builder()
-                .label(if bucket == TransferBucket::Throwaway {
+                .label(if is_text {
+                    "Copy"
+                } else if bucket == TransferBucket::Throwaway {
                     "Save & Clear"
                 } else {
                     "Save"
@@ -797,6 +837,18 @@ impl AppCtx {
             let file_dl = file.clone();
             let dir_dl = downloads_dir.clone();
             save_btn.connect_clicked(move |_| {
+                if is_text {
+                    if let Some(txt) = file_dl.inline_text() {
+                        gtk4::prelude::WidgetExt::display(&ctx_dl.window)
+                            .clipboard()
+                            .set_text(txt);
+                        ctx_dl.toast("Copied to clipboard");
+                    } else {
+                        ctx_dl.toast("Copying snippet...");
+                        ctx_dl.sync.fetch_transfer_text(file_dl.clone());
+                    }
+                    return;
+                }
                 ctx_dl.toast(&format!("Downloading {}...", file_dl.filename));
                 ctx_dl.sync.download_transfer(
                     bucket,
@@ -963,6 +1015,7 @@ impl AppCtx {
         if let Some(bucket) = self.active_view.get().transfer_bucket() {
             let clipboard = gtk4::prelude::WidgetExt::display(&self.window).clipboard();
             let ctx = self.clone();
+            let cb_text = clipboard.clone();
             clipboard.read_texture_async(gio::Cancellable::NONE, move |res| match res {
                 Ok(Some(tex)) => {
                     let png = tex.save_to_png_bytes();
@@ -978,6 +1031,18 @@ impl AppCtx {
                         "image/png".to_string(),
                         png.as_ref().to_vec(),
                     );
+                }
+                Ok(None) | Err(_) if bucket == TransferBucket::Throwaway => {
+                    let ctx2 = ctx.clone();
+                    cb_text.read_text_async(gio::Cancellable::NONE, move |tres| match tres {
+                        Ok(Some(txt)) if !txt.trim().is_empty() => {
+                            ctx2.toast("Sending text to Throwaway...");
+                            ctx2.sync
+                                .upload_transfer_text(TransferBucket::Throwaway, txt.to_string());
+                        }
+                        Ok(_) => ctx2.toast("Clipboard is empty"),
+                        Err(e) => ctx2.toast(&format!("Clipboard read failed: {e}")),
+                    });
                 }
                 Ok(None) => ctx.toast("Clipboard does not contain an image"),
                 Err(e) => ctx.toast(&format!("Clipboard read failed: {e}")),
@@ -2836,6 +2901,12 @@ pub fn build_ui(app: &adw::Application) {
                     }
                 }
                 SyncEvent::TransferToast(msg) => ctx.toast(&msg),
+                SyncEvent::TransferTextReady(text) => {
+                    gtk4::prelude::WidgetExt::display(&ctx.window)
+                        .clipboard()
+                        .set_text(&text);
+                    ctx.toast("Copied to clipboard");
+                }
                 SyncEvent::FolderLinked(Ok((ch, moved, added))) => {
                     ctx.finish_folder_link(ch, moved, added);
                 }

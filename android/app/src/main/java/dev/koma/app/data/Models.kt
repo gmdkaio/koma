@@ -45,6 +45,29 @@ enum class FileBucket(val folderName: String, val label: String) {
     FILES(".files", "Files"),
 }
 
+const val CLIP_PREFIX = "koma-clip:"
+const val CLIP_TRUNC_PREFIX = "koma-clip-trunc:"
+const val CLIP_INLINE_LIMIT = 1000
+const val THROWAWAY_TEXT_TTL_MS = 60L * 60L * 1000L
+
+fun buildClipDescription(text: String): String =
+    if (text.length <= CLIP_INLINE_LIMIT) {
+        "$CLIP_PREFIX$text"
+    } else {
+        "$CLIP_TRUNC_PREFIX${text.take(240)}"
+    }
+
+fun formatRelativeAge(createdAtMillis: Long, nowMillis: Long = System.currentTimeMillis()): String {
+    if (createdAtMillis <= 0L) return ""
+    val diffSec = ((nowMillis - createdAtMillis) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "just now"
+        diffSec < 3600L -> "${diffSec / 60L}m ago"
+        diffSec < 86400L -> "${diffSec / 3600L}h ago"
+        else -> "${diffSec / 86400L}d ago"
+    }
+}
+
 @Immutable
 @Serializable
 data class DriveTransferFile(
@@ -54,12 +77,58 @@ data class DriveTransferFile(
     val mimeType: String,
     val sizeBytes: Long = 0L,
     val createdAtMillis: Long = 0L,
+    val description: String? = null,
 ) {
+    val isTextSnippet: Boolean
+        get() = description?.startsWith(CLIP_PREFIX) == true ||
+            description?.startsWith(CLIP_TRUNC_PREFIX) == true ||
+            (filename.startsWith("clip_") && filename.endsWith(".txt"))
+
+    val inlineText: String?
+        get() = description?.takeIf { it.startsWith(CLIP_PREFIX) }?.removePrefix(CLIP_PREFIX)
+
+    val previewText: String
+        get() {
+            val raw = when {
+                description?.startsWith(CLIP_PREFIX) == true -> description.removePrefix(CLIP_PREFIX)
+                description?.startsWith(CLIP_TRUNC_PREFIX) == true -> description.removePrefix(CLIP_TRUNC_PREFIX)
+                else -> return filename
+            }
+            val single = raw.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+                .trim()
+            return single.ifEmpty { "(whitespace)" }
+        }
+
+    val isUrlSnippet: Boolean
+        get() {
+            if (!isTextSnippet) return false
+            val t = previewText.trim()
+            return !t.any { it.isWhitespace() } && (t.startsWith("https://") || t.startsWith("http://"))
+        }
+
     val extBadge: String
-        get() = filename.substringAfterLast('.', "")
-            .uppercase()
-            .takeIf { it.isNotEmpty() && it.length <= 5 }
-            ?: "FILE"
+        get() = when {
+            isUrlSnippet -> "URL"
+            isTextSnippet -> "TXT"
+            else -> filename.substringAfterLast('.', "")
+                .uppercase()
+                .takeIf { it.isNotEmpty() && it.length <= 5 }
+                ?: "FILE"
+        }
+
+    fun isExpiredText(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        if (bucket != FileBucket.THROWAWAY || !isTextSnippet || createdAtMillis <= 0L) return false
+        return (nowMillis - createdAtMillis) >= THROWAWAY_TEXT_TTL_MS
+    }
+
+    fun remainingTtlMinutes(nowMillis: Long = System.currentTimeMillis()): Long? {
+        if (bucket != FileBucket.THROWAWAY || !isTextSnippet || createdAtMillis <= 0L) return null
+        val remMs = (THROWAWAY_TEXT_TTL_MS - (nowMillis - createdAtMillis)).coerceAtLeast(0L)
+        return (remMs + 59_999L) / 60_000L
+    }
 }
 
 @Serializable

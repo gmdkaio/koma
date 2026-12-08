@@ -32,20 +32,32 @@ class DriveRepository(
     private val cacheFile = File(context.filesDir, "catalog_cache.json")
     private val shareDir = File(context.cacheDir, "share").apply { mkdirs() }
 
-    fun loadCachedCatalog(): CatalogCache? = runCatching {
-        if (!cacheFile.exists()) return null
-        json.decodeFromString<CatalogCache>(cacheFile.readText())
-    }.getOrNull()
+    fun loadCachedCatalog(): CatalogCache? = synchronized(CATALOG_LOCK) {
+        runCatching {
+            if (!cacheFile.exists()) return@synchronized null
+            json.decodeFromString<CatalogCache>(cacheFile.readText())
+        }.getOrNull()
+    }
 
     fun saveCachedCatalog(catalog: CatalogCache) {
-        runCatching {
-            cacheFile.writeText(json.encodeToString(catalog))
+        synchronized(CATALOG_LOCK) {
+            runCatching {
+                val tmp = File(context.filesDir, "catalog_cache.json.tmp")
+                tmp.writeText(json.encodeToString(catalog))
+                if (!tmp.renameTo(cacheFile)) {
+                    tmp.copyTo(cacheFile, overwrite = true)
+                    tmp.delete()
+                }
+            }
         }
     }
 
     fun clearCache() {
-        runCatching { cacheFile.delete() }
+        synchronized(CATALOG_LOCK) {
+            runCatching { cacheFile.delete() }
+        }
         runCatching { shareDir.listFiles()?.forEach { it.delete() } }
+        runCatching { File(context.cacheDir, "widget_thumbs").listFiles()?.forEach { it.delete() } }
     }
 
     suspend fun syncCatalog(): CatalogCache = withContext(Dispatchers.IO) {
@@ -92,6 +104,7 @@ class DriveRepository(
 
         images.sortByDescending { it.createdAtMillis }
 
+        val nowMillis = System.currentTimeMillis()
         val transferFiles = ArrayList<DriveTransferFile>()
         val specialPairs = listOfNotNull(
             throwawayFolderId?.let { it to FileBucket.THROWAWAY },
@@ -101,10 +114,15 @@ class DriveRepository(
             val rows = listFiles(
                 token = token,
                 query = "mimeType != '$FOLDER_MIME' and '$folderId' in parents and trashed = false",
-                fields = "nextPageToken,files(id,name,mimeType,size,createdTime)",
+                fields = "nextPageToken,files(id,name,mimeType,size,createdTime,description)",
             )
             for (r in rows) {
-                transferFiles.add(r.toTransferFile(bucket))
+                val tf = r.toTransferFile(bucket)
+                if (tf.isExpiredText(nowMillis)) {
+                    runCatching { deleteTransferFile(tf.id) }
+                    continue
+                }
+                transferFiles.add(tf)
             }
         }
         transferFiles.sortByDescending { it.createdAtMillis }
@@ -357,7 +375,7 @@ class DriveRepository(
                         val url = "https://www.googleapis.com/upload/drive/v3/files".toHttpUrl()
                             .newBuilder()
                             .addQueryParameter("uploadType", "multipart")
-                            .addQueryParameter("fields", "id,name,mimeType,size,createdTime")
+                            .addQueryParameter("fields", "id,name,mimeType,size,createdTime,description")
                             .build()
 
                         val req = Request.Builder()
@@ -375,6 +393,62 @@ class DriveRepository(
                 }
             }.awaitAll()
         }
+    }
+
+    suspend fun uploadTransferText(
+        folderId: String,
+        text: String,
+    ): DriveTransferFile = withContext(Dispatchers.IO) {
+        val token = auth.getValidAccessToken()
+        val secs = System.currentTimeMillis() / 1000L
+        val filename = "clip_$secs.txt"
+        val description = buildClipDescription(text)
+        val bytes = text.toByteArray(Charsets.UTF_8)
+
+        val metadataJson = json.encodeToString(
+            UploadMetaBody(
+                name = filename,
+                parents = listOf(folderId),
+                description = description,
+            )
+        )
+        val boundary = "koma_${System.nanoTime()}"
+        val multipart = ByteArrayOutputStream().apply {
+            write("--$boundary\r\n".toByteArray())
+            write("Content-Type: application/json; charset=UTF-8\r\n\r\n".toByteArray())
+            write(metadataJson.toByteArray(Charsets.UTF_8))
+            write("\r\n--$boundary\r\n".toByteArray())
+            write("Content-Type: text/plain; charset=utf-8\r\n\r\n".toByteArray())
+            write(bytes)
+            write("\r\n--$boundary--\r\n".toByteArray())
+        }.toByteArray()
+
+        val url = "https://www.googleapis.com/upload/drive/v3/files".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("uploadType", "multipart")
+            .addQueryParameter("fields", "id,name,mimeType,size,createdTime,description")
+            .build()
+
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .post(multipart.toRequestBody("multipart/related; boundary=$boundary".toMediaType()))
+            .build()
+
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("Text upload failed (${resp.code}): $raw")
+            val dto = json.decodeFromString<DriveFileDto>(raw)
+            dto.toTransferFile(FileBucket.THROWAWAY).let { tf ->
+                if (tf.description == null) tf.copy(description = description) else tf
+            }
+        }
+    }
+
+    suspend fun downloadTransferText(file: DriveTransferFile): String = withContext(Dispatchers.IO) {
+        file.inlineText?.let { return@withContext it }
+        val local = downloadTransferFile(file)
+        local.readText(Charsets.UTF_8)
     }
 
     suspend fun downloadTransferFile(file: DriveTransferFile): File = withContext(Dispatchers.IO) {
@@ -435,6 +509,7 @@ class DriveRepository(
                     FileBucket.FILES.folderName -> filesId = f.id
                 }
             }
+            val nowMillis = System.currentTimeMillis()
             val out = ArrayList<DriveTransferFile>()
             val pairs = listOfNotNull(
                 throwId?.let { it to FileBucket.THROWAWAY },
@@ -444,9 +519,16 @@ class DriveRepository(
                 val rows = listFiles(
                     token = token,
                     query = "mimeType != '$FOLDER_MIME' and '$fid' in parents and trashed = false",
-                    fields = "nextPageToken,files(id,name,mimeType,size,createdTime)",
+                    fields = "nextPageToken,files(id,name,mimeType,size,createdTime,description)",
                 )
-                for (r in rows) out.add(r.toTransferFile(bucket))
+                for (r in rows) {
+                    val tf = r.toTransferFile(bucket)
+                    if (tf.isExpiredText(nowMillis)) {
+                        runCatching { deleteTransferFile(tf.id) }
+                        continue
+                    }
+                    out.add(tf)
+                }
             }
             out.sortByDescending { it.createdAtMillis }
             Triple(throwId, filesId, out)
@@ -556,6 +638,7 @@ class DriveRepository(
         val mimeType: String = "image/png",
         val size: String? = null,
         val createdTime: String? = null,
+        val description: String? = null,
         val parents: List<String> = emptyList(),
         val thumbnailLink: String? = null,
         val imageMediaMetadata: ImageMetaDto? = null,
@@ -590,6 +673,7 @@ class DriveRepository(
                 mimeType = mimeType.ifBlank { "application/octet-stream" },
                 sizeBytes = size?.toLongOrNull() ?: 0L,
                 createdAtMillis = millis,
+                description = description,
             )
         }
     }
@@ -611,6 +695,7 @@ class DriveRepository(
     private data class UploadMetaBody(
         val name: String,
         val parents: List<String>,
+        val description: String? = null,
     )
 
     @Serializable
@@ -619,6 +704,7 @@ class DriveRepository(
     )
 
     companion object {
+        private val CATALOG_LOCK = Any()
         private const val FOLDER_MIME = "application/vnd.google-apps.folder"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }

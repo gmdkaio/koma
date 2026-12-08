@@ -39,6 +39,67 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".widget.WidgetActionActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Koma.Translucent" />
+
+        <activity
+            android:name=".widget.WidgetConfigActivity"
+            android:exported="true"
+            android:label="@string/widget_gallery_frame_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name=".widget.HomeWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_home_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="dev.koma.app.widget.HOME_REFRESH" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_home_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.ThrowawayWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_throwaway_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="dev.koma.app.widget.THROWAWAY_REFRESH" />
+                <action android:name="dev.koma.app.widget.THROWAWAY_COPY" />
+                <action android:name="dev.koma.app.widget.THROWAWAY_SAVE" />
+                <action android:name="dev.koma.app.widget.THROWAWAY_DELETE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_throwaway_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.GalleryFrameWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_gallery_frame_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="dev.koma.app.widget.GALLERY_REFRESH" />
+                <action android:name="dev.koma.app.widget.FRAME_SHUFFLE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_gallery_frame_info" />
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

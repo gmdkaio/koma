@@ -6,7 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::storage::gdrive::{
-    GDriveBackend, TransferFile, authorize_interactive, clear_saved_tokens, has_saved_tokens,
+    GDriveBackend, TransferFile, authorize_interactive, build_clip_description, clear_saved_tokens,
+    has_saved_tokens, now_unix_secs,
 };
 use crate::storage::{RemoteFile, StorageBackend};
 use crate::store::{Channel, Store, slugify, unique_path_in_dir};
@@ -72,6 +73,7 @@ pub enum SyncEvent {
         files: Vec<TransferFile>,
     },
     TransferToast(String),
+    TransferTextReady(String),
     FolderLinked(Result<(Channel, usize, usize), String>),
 }
 
@@ -92,6 +94,7 @@ enum SyncCmd {
         bucket: TransferBucket,
         filename: String,
         mime_type: String,
+        description: Option<String>,
         bytes: Vec<u8>,
     },
     DownloadTransfer {
@@ -99,6 +102,9 @@ enum SyncCmd {
         file: TransferFile,
         dest_dir: PathBuf,
         auto_delete: bool,
+    },
+    FetchTransferText {
+        file: TransferFile,
     },
     DeleteTransfer {
         bucket: TransferBucket,
@@ -167,8 +173,26 @@ impl SyncHandle {
             bucket,
             filename,
             mime_type,
+            description: None,
             bytes,
         });
+    }
+
+    pub fn upload_transfer_text(&self, bucket: TransferBucket, text: String) {
+        let ts = now_unix_secs();
+        let filename = format!("clip_{ts}.txt");
+        let description = Some(build_clip_description(&text));
+        let _ = self.tx.send(SyncCmd::UploadTransferBytes {
+            bucket,
+            filename,
+            mime_type: "text/plain; charset=utf-8".to_string(),
+            description,
+            bytes: text.into_bytes(),
+        });
+    }
+
+    pub fn fetch_transfer_text(&self, file: TransferFile) {
+        let _ = self.tx.send(SyncCmd::FetchTransferText { file });
     }
 
     pub fn download_transfer(
@@ -360,6 +384,7 @@ fn worker_loop(data_root: PathBuf, cmd_rx: Receiver<SyncCmd>, evt_tx: Sender<Syn
                 bucket,
                 filename,
                 mime_type,
+                description,
                 bytes,
             }) => {
                 if backend.is_none() && has_saved_tokens(&data_root) {
@@ -371,16 +396,43 @@ fn worker_loop(data_root: PathBuf, cmd_rx: Receiver<SyncCmd>, evt_tx: Sender<Syn
                     ));
                     continue;
                 };
-                match b.upload_special_bytes(bucket.folder_name(), &filename, &mime_type, &bytes) {
+                match b.upload_special_bytes_with_description(
+                    bucket.folder_name(),
+                    &filename,
+                    &mime_type,
+                    description.as_deref(),
+                    &bytes,
+                ) {
                     Ok(_) => {
                         refresh_transfers_now(b, &evt_tx, None);
-                        let _ = evt_tx.send(SyncEvent::TransferToast(format!(
-                            "Uploaded {filename} to {}",
-                            bucket.label()
-                        )));
+                        let label = if description.is_some() {
+                            format!("Sent text to {}", bucket.label())
+                        } else {
+                            format!("Uploaded {filename} to {}", bucket.label())
+                        };
+                        let _ = evt_tx.send(SyncEvent::TransferToast(label));
                     }
                     Err(e) => {
                         let _ = evt_tx.send(SyncEvent::TransferToast(format!("Upload failed: {e}")));
+                    }
+                }
+            }
+            Ok(SyncCmd::FetchTransferText { file }) => {
+                let Some(ref b) = backend else {
+                    let _ = evt_tx.send(SyncEvent::TransferToast(
+                        "Connect Google Drive in Settings first".to_string(),
+                    ));
+                    continue;
+                };
+                match b.download_file(&file.remote_id) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        let _ = evt_tx.send(SyncEvent::TransferTextReady(text));
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(SyncEvent::TransferToast(format!(
+                            "Could not fetch snippet: {e}"
+                        )));
                     }
                 }
             }

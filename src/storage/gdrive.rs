@@ -21,6 +21,10 @@ const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const ROOT_FOLDER_NAME: &str = "koma";
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+pub const CLIP_PREFIX: &str = "koma-clip:";
+pub const CLIP_TRUNC_PREFIX: &str = "koma-clip-trunc:";
+pub const CLIP_INLINE_LIMIT: usize = 1000;
+pub const THROWAWAY_TEXT_TTL_SECS: i64 = 3600;
 
 #[derive(Debug, Clone)]
 pub struct TransferFile {
@@ -28,6 +32,129 @@ pub struct TransferFile {
     pub filename: String,
     pub size_bytes: u64,
     pub created_time: String,
+    pub description: Option<String>,
+}
+
+impl TransferFile {
+    pub fn is_text_snippet(&self) -> bool {
+        if let Some(ref d) = self.description {
+            if d.starts_with(CLIP_PREFIX) || d.starts_with(CLIP_TRUNC_PREFIX) {
+                return true;
+            }
+        }
+        self.filename.starts_with("clip_") && self.filename.ends_with(".txt")
+    }
+
+    pub fn inline_text(&self) -> Option<&str> {
+        self.description
+            .as_deref()
+            .and_then(|d| d.strip_prefix(CLIP_PREFIX))
+    }
+
+    pub fn preview_text(&self) -> Option<String> {
+        let raw = self.description.as_deref().and_then(|d| {
+            d.strip_prefix(CLIP_PREFIX)
+                .or_else(|| d.strip_prefix(CLIP_TRUNC_PREFIX))
+        })?;
+        let single_line = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = single_line.trim();
+        if trimmed.is_empty() {
+            Some("(whitespace)".to_string())
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    pub fn is_url_snippet(&self) -> bool {
+        let Some(preview) = self.preview_text() else {
+            return false;
+        };
+        let t = preview.trim();
+        !t.contains(char::is_whitespace) && (t.starts_with("https://") || t.starts_with("http://"))
+    }
+
+    pub fn is_expired_text(&self, now_unix_secs: i64) -> bool {
+        if !self.is_text_snippet() {
+            return false;
+        }
+        let Some(created) = parse_rfc3339_unix_secs(&self.created_time) else {
+            return false;
+        };
+        now_unix_secs.saturating_sub(created) >= THROWAWAY_TEXT_TTL_SECS
+    }
+
+    pub fn remaining_ttl_mins(&self, now_unix_secs: i64) -> Option<i64> {
+        if !self.is_text_snippet() {
+            return None;
+        }
+        let created = parse_rfc3339_unix_secs(&self.created_time)?;
+        let rem_secs = (THROWAWAY_TEXT_TTL_SECS - now_unix_secs.saturating_sub(created)).max(0);
+        Some((rem_secs + 59) / 60)
+    }
+}
+
+pub fn build_clip_description(text: &str) -> String {
+    if text.chars().count() <= CLIP_INLINE_LIMIT {
+        format!("{CLIP_PREFIX}{text}")
+    } else {
+        let preview: String = text.chars().take(240).collect();
+        format!("{CLIP_TRUNC_PREFIX}{preview}")
+    }
+}
+
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
+    // Handles Google Drive RFC3339 UTC timestamps like "2026-12-08T04:15:30.123Z"
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't')
+        || b[13] != b':' || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-epoch inverse algorithm (days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let base = days * 86_400 + hour * 3600 + min * 60 + sec;
+
+    // Optional timezone offset after fractional seconds
+    let rest = &s[19..];
+    let tz = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset_secs = if tz.is_empty() || tz == "Z" || tz == "z" {
+        0i64
+    } else if tz.len() >= 6 && (tz.starts_with('+') || tz.starts_with('-')) && &tz[3..4] == ":" {
+        let sign = if tz.starts_with('+') { 1i64 } else { -1i64 };
+        let oh: i64 = tz[1..3].parse().ok()?;
+        let om: i64 = tz[4..6].parse().ok()?;
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+    Some(base - offset_secs)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +204,8 @@ struct DriveFileItem {
     size: Option<String>,
     #[serde(rename = "createdTime", default)]
     created_time: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -440,7 +569,7 @@ impl GDriveBackend {
                 .query("q", q)
                 .query("spaces", "drive")
                 .query("pageSize", "1000")
-                .query("fields", "nextPageToken,files(id,name,mimeType,parents,size,createdTime)");
+                .query("fields", "nextPageToken,files(id,name,mimeType,parents,size,createdTime,description)");
             if let Some(ref tok) = page_token {
                 req = req.query("pageToken", tok);
             }
@@ -475,10 +604,11 @@ impl GDriveBackend {
             "mimeType != '{FOLDER_MIME}' and '{}' in parents and trashed = false",
             escape_query(&folder.id)
         );
-        let mut items: Vec<TransferFile> = self
-            .query_files(&q)?
-            .into_iter()
-            .map(|f| TransferFile {
+        let now = now_unix_secs();
+        let is_throwaway = folder_name == ".throwaway";
+        let mut items: Vec<TransferFile> = Vec::new();
+        for f in self.query_files(&q)? {
+            let tf = TransferFile {
                 remote_id: f.id,
                 filename: f.name,
                 size_bytes: f
@@ -487,8 +617,14 @@ impl GDriveBackend {
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0),
                 created_time: f.created_time.unwrap_or_default(),
-            })
-            .collect();
+                description: f.description,
+            };
+            if is_throwaway && tf.is_expired_text(now) {
+                let _ = self.delete_item(&tf.remote_id);
+                continue;
+            }
+            items.push(tf);
+        }
         items.sort_by(|a, b| b.created_time.cmp(&a.created_time));
         Ok(items)
     }
@@ -516,15 +652,35 @@ impl GDriveBackend {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<TransferFile, String> {
+        self.upload_special_bytes_with_description(folder_name, filename, mime_type, None, bytes)
+    }
+
+    pub fn upload_special_bytes_with_description(
+        &self,
+        folder_name: &str,
+        filename: &str,
+        mime_type: &str,
+        description: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<TransferFile, String> {
         let folder_id = self.ensure_channel_folder(folder_name)?;
         let auth = self.auth_header()?;
         let boundary = format!("koma_boundary_{}", random_hex(12)?);
 
-        let meta_json = serde_json::json!({
-            "name": filename,
-            "parents": [folder_id],
-        })
-        .to_string();
+        let meta_json = if let Some(desc) = description {
+            serde_json::json!({
+                "name": filename,
+                "parents": [folder_id],
+                "description": desc,
+            })
+            .to_string()
+        } else {
+            serde_json::json!({
+                "name": filename,
+                "parents": [folder_id],
+            })
+            .to_string()
+        };
 
         let mut body = Vec::with_capacity(bytes.len() + meta_json.len() + 256);
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -542,7 +698,7 @@ impl GDriveBackend {
             .header("Authorization", &auth)
             .header("Content-Type", &ct)
             .query("uploadType", "multipart")
-            .query("fields", "id,name,mimeType,size,createdTime")
+            .query("fields", "id,name,mimeType,size,createdTime,description")
             .send(body.as_slice())
             .map_err(|e| format!("Drive upload {filename} failed: {e}"))?
             .body_mut()
@@ -558,6 +714,7 @@ impl GDriveBackend {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(bytes.len() as u64),
             created_time: uploaded.created_time.unwrap_or_default(),
+            description: uploaded.description.or_else(|| description.map(str::to_string)),
         })
     }
 }
@@ -886,5 +1043,59 @@ mod tests {
 
         assert!(parse_client_json(r#"{"installed":{"client_id":""}}"#).is_err());
         assert!(parse_client_json(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn rfc3339_parser_handles_utc_and_offsets() {
+        assert_eq!(parse_rfc3339_unix_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-08T04:15:30.456Z"),
+            Some(1_796_703_330)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-08T01:15:30-03:00"),
+            Some(1_796_703_330)
+        );
+        assert_eq!(parse_rfc3339_unix_secs("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn throwaway_text_snippet_metadata_and_expiry() {
+        let short = TransferFile {
+            remote_id: "id1".into(),
+            filename: "clip_1796703330.txt".into(),
+            size_bytes: 31,
+            created_time: "2026-12-08T04:15:30.000Z".into(),
+            description: Some(build_clip_description("https://github.com/gmdkaio/koma")),
+        };
+        assert!(short.is_text_snippet());
+        assert!(short.is_url_snippet());
+        assert_eq!(short.inline_text(), Some("https://github.com/gmdkaio/koma"));
+        assert!(!short.is_expired_text(1_796_703_330 + 3599));
+        assert!(short.is_expired_text(1_796_703_330 + 3600));
+
+        let long_text = "a".repeat(CLIP_INLINE_LIMIT + 50);
+        let long_desc = build_clip_description(&long_text);
+        assert!(long_desc.starts_with(CLIP_TRUNC_PREFIX));
+        let long_file = TransferFile {
+            remote_id: "id2".into(),
+            filename: "clip_1796703330.txt".into(),
+            size_bytes: long_text.len() as u64,
+            created_time: "2026-12-08T04:15:30.000Z".into(),
+            description: Some(long_desc),
+        };
+        assert!(long_file.is_text_snippet());
+        assert_eq!(long_file.inline_text(), None);
+        assert!(!long_file.is_url_snippet());
+
+        let regular = TransferFile {
+            remote_id: "id3".into(),
+            filename: "notes.pdf".into(),
+            size_bytes: 1024,
+            created_time: "2026-01-01T00:00:00Z".into(),
+            description: None,
+        };
+        assert!(!regular.is_text_snippet());
+        assert!(!regular.is_expired_text(1_796_703_330 + 999_999));
     }
 }

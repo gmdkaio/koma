@@ -46,6 +46,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.reloadFromDiskCache()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -54,11 +59,29 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        val widgetTab = intent.getStringExtra(EXTRA_OPEN_TAB)
+        if (!widgetTab.isNullOrBlank()) {
+            viewModel.openFromWidget(
+                tab = widgetTab,
+                channelId = intent.getStringExtra(EXTRA_CHANNEL_ID),
+                imageId = intent.getStringExtra(EXTRA_OPEN_IMAGE_ID),
+                triggerUpload = intent.getBooleanExtra(EXTRA_PICK_UPLOAD, false),
+            )
+            intent.removeExtra(EXTRA_OPEN_TAB)
+            intent.removeExtra(EXTRA_PICK_UPLOAD)
+            return
+        }
         when (intent.action) {
             Intent.ACTION_SEND -> {
                 val uri = extractSingleStream(intent)
                 if (uri != null) {
                     viewModel.handleIncomingShare(listOf(uri))
+                } else {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                        ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+                    if (!sharedText.isNullOrBlank()) {
+                        viewModel.handleIncomingTextShare(sharedText)
+                    }
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
@@ -68,6 +91,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "koma.extra.open_tab"
+        const val EXTRA_CHANNEL_ID = "koma.extra.channel_id"
+        const val EXTRA_OPEN_IMAGE_ID = "koma.extra.open_image_id"
+        const val EXTRA_PICK_UPLOAD = "koma.extra.pick_upload"
     }
 
     @Suppress("DEPRECATION")

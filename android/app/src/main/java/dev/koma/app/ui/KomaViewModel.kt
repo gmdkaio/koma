@@ -7,10 +7,6 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.ImageLoader
-import coil3.disk.DiskCache
-import coil3.disk.directory
-import coil3.memory.MemoryCache
-import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import dev.koma.app.data.ActiveTab
 import dev.koma.app.data.AuthManager
 import dev.koma.app.data.CatalogCache
@@ -19,21 +15,21 @@ import dev.koma.app.data.DriveImage
 import dev.koma.app.data.DriveRepository
 import dev.koma.app.data.DriveTransferFile
 import dev.koma.app.data.FileBucket
+import dev.koma.app.data.KomaImageLoader
 import dev.koma.app.data.KomaTheme
 import dev.koma.app.data.MediaExport
 import dev.koma.app.data.SignInOutcome
 import dev.koma.app.data.SortOrder
+import dev.koma.app.widget.KomaWidgets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
-import java.io.File
 import java.util.concurrent.TimeUnit
 
 data class KomaUiState(
@@ -59,6 +55,7 @@ data class KomaUiState(
     val pendingDeleteIds: List<String> = emptyList(),
     val showCreateChannel: Boolean = false,
     val autoSaveChannelIds: Set<String> = emptySet(),
+    val pendingWidgetUpload: Boolean = false,
 ) {
     val throwawayFiles: List<DriveTransferFile>
         get() = transferFiles.filter { it.bucket == FileBucket.THROWAWAY }
@@ -94,44 +91,10 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
 
     val auth = AuthManager(application)
     private val repo = DriveRepository(application, baseHttp, auth)
-
-    private val coilHttp: OkHttpClient = baseHttp.newBuilder()
-        .addInterceptor { chain ->
-            val req = chain.request()
-            val host = req.url.host
-            val needsAuth = host.endsWith("googleapis.com") || host.endsWith("googleusercontent.com")
-            if (!needsAuth) {
-                return@addInterceptor chain.proceed(req)
-            }
-            val token = auth.currentAccessTokenBlocking()
-                ?: runCatching { runBlocking { auth.getValidAccessToken() } }.getOrNull()
-            val nextReq = if (!token.isNullOrBlank()) {
-                req.newBuilder().header("Authorization", "Bearer $token").build()
-            } else {
-                req
-            }
-            chain.proceed(nextReq)
-        }
-        .build()
-
-    val imageLoader: ImageLoader = ImageLoader.Builder(application)
-        .components {
-            add(OkHttpNetworkFetcherFactory(callFactory = { coilHttp }))
-        }
-        .memoryCache {
-            MemoryCache.Builder()
-                .maxSizePercent(application, 0.25)
-                .build()
-        }
-        .diskCache {
-            DiskCache.Builder()
-                .directory(File(application.cacheDir, "coil_thumbs"))
-                .maxSizeBytes(150L * 1024L * 1024L)
-                .build()
-        }
-        .build()
+    val imageLoader: ImageLoader = KomaImageLoader.get(application)
 
     private val autoSaveMutex = Mutex()
+    private val recentTransferUploads = LinkedHashMap<String, DriveTransferFile>()
 
     private val _uiState = MutableStateFlow(
         KomaUiState(
@@ -203,8 +166,78 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun handleIncomingTextShare(rawText: String) {
+        val text = rawText.trim()
+        if (text.isEmpty()) return
+        if (!auth.isSignedIn) {
+            toast("Sign in to Google Drive first")
+            return
+        }
+        selectTab(ActiveTab.Throwaway)
+        uploadThrowawayText(text)
+    }
+
+    fun openFromWidget(
+        tab: String?,
+        channelId: String?,
+        imageId: String?,
+        triggerUpload: Boolean,
+    ) {
+        val targetTab = when (tab) {
+            "throwaway" -> ActiveTab.Throwaway
+            "channel" -> if (!channelId.isNullOrBlank()) ActiveTab.Channel(channelId) else ActiveTab.Home
+            else -> ActiveTab.Home
+        }
+        _uiState.update { st ->
+            val resolvedTab = when (targetTab) {
+                is ActiveTab.Channel -> if (st.channels.any { it.id == targetTab.id } || st.channels.isEmpty()) {
+                    targetTab
+                } else {
+                    ActiveTab.Home
+                }
+                else -> targetTab
+            }
+            val nextState = st.copy(
+                activeTab = resolvedTab,
+                selectedIds = emptySet(),
+                pendingWidgetUpload = triggerUpload,
+            )
+            val viewerIdx = if (!imageId.isNullOrBlank()) {
+                nextState.visibleImages.indexOfFirst { it.id == imageId }.takeIf { it >= 0 }
+            } else {
+                null
+            }
+            nextState.copy(viewerIndex = viewerIdx)
+        }
+        if (targetTab == ActiveTab.Throwaway) {
+            refreshTransfersOnly()
+        }
+    }
+
+    fun consumePendingWidgetUpload() {
+        _uiState.update { it.copy(pendingWidgetUpload = false) }
+    }
+
     fun dismissIncomingShare() {
         _uiState.update { it.copy(pendingShareUris = emptyList()) }
+    }
+
+    fun reloadFromDiskCache() {
+        if (!auth.isSignedIn) return
+        val cached = repo.loadCachedCatalog() ?: return
+        val current = _uiState.value
+        if (cached.transferFiles != current.transferFiles || cached.images != current.allImages) {
+            _uiState.update { st ->
+                st.copy(
+                    rootFolderId = cached.rootFolderId,
+                    throwawayFolderId = cached.throwawayFolderId,
+                    filesFolderId = cached.filesFolderId,
+                    channels = cached.channels,
+                    allImages = cached.images,
+                    transferFiles = cached.transferFiles,
+                )
+            }
+        }
     }
 
     fun syncNow() {
@@ -213,7 +246,13 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isSyncing = true) }
             runCatching { repo.syncCatalog() }
                 .onSuccess { catalog ->
-                    applyCatalog(catalog)
+                    val mergedTransfers = mergeRecentTransfers(catalog.transferFiles)
+                    val mergedCatalog = if (mergedTransfers != catalog.transferFiles) {
+                        catalog.copy(transferFiles = mergedTransfers).also { repo.saveCachedCatalog(it) }
+                    } else {
+                        catalog
+                    }
+                    applyCatalog(mergedCatalog)
                     _uiState.update { it.copy(isSyncing = false) }
                     autoSaveEnabledChannels()
                 }
@@ -233,6 +272,7 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
     fun setTheme(theme: KomaTheme) {
         auth.saveTheme(theme)
         _uiState.update { it.copy(theme = theme) }
+        KomaWidgets.refreshAll(getApplication())
     }
 
     fun toggleChannelsCollapsed() {
@@ -584,7 +624,11 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 Triple(rootId, folderId, added)
             }.onSuccess { (rootId, folderId, added) ->
-                val merged = (added + _uiState.value.transferFiles)
+                synchronized(recentTransferUploads) {
+                    added.forEach { recentTransferUploads[it.id] = it }
+                }
+                val diskTransfers = repo.loadCachedCatalog()?.transferFiles ?: _uiState.value.transferFiles
+                val merged = (added + diskTransfers)
                     .distinctBy { it.id }
                     .sortedByDescending { it.createdAtMillis }
                 _uiState.update { st ->
@@ -609,6 +653,9 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 toast("Uploaded ${added.size} file(s) to ${bucket.label}")
+                if (bucket == FileBucket.THROWAWAY) {
+                    KomaWidgets.refreshThrowaway(getApplication())
+                }
             }.onFailure { err ->
                 _uiState.update { it.copy(busyMessage = null) }
                 toast(err.message ?: "Upload failed")
@@ -655,23 +702,130 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repo.syncTransfersOnly(rootId) }
                 .onSuccess { (throwId, filesId, transfers) ->
+                    val mergedTransfers = mergeRecentTransfers(transfers)
+                    val changed = mergedTransfers != _uiState.value.transferFiles
                     _uiState.update { st ->
-                        repo.saveCachedCatalog(
-                            CatalogCache(
-                                rootFolderId = rootId,
-                                channels = st.channels,
-                                images = st.allImages,
-                                throwawayFolderId = throwId,
-                                filesFolderId = filesId,
-                                transferFiles = transfers,
+                        if (changed || throwId != st.throwawayFolderId || filesId != st.filesFolderId) {
+                            repo.saveCachedCatalog(
+                                CatalogCache(
+                                    rootFolderId = rootId,
+                                    channels = st.channels,
+                                    images = st.allImages,
+                                    throwawayFolderId = throwId,
+                                    filesFolderId = filesId,
+                                    transferFiles = mergedTransfers,
+                                )
                             )
-                        )
+                        }
                         st.copy(
                             throwawayFolderId = throwId,
                             filesFolderId = filesId,
-                            transferFiles = transfers,
+                            transferFiles = mergedTransfers,
                         )
                     }
+                    if (changed) {
+                        KomaWidgets.refreshThrowaway(getApplication())
+                    }
+                }
+        }
+    }
+
+    fun uploadThrowawayText(rawText: String) {
+        val text = rawText.trim()
+        if (text.isEmpty()) {
+            toast("Nothing to send")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Sending text to Throwaway...") }
+            runCatching {
+                val rootId = _uiState.value.rootFolderId ?: repo.syncCatalog().rootFolderId
+                val folderId = _uiState.value.throwawayFolderId
+                    ?: repo.ensureSpecialFolder(rootId, FileBucket.THROWAWAY)
+                val added = repo.uploadTransferText(folderId, text)
+                Triple(rootId, folderId, added)
+            }.onSuccess { (rootId, folderId, added) ->
+                synchronized(recentTransferUploads) {
+                    recentTransferUploads[added.id] = added
+                }
+                val diskTransfers = repo.loadCachedCatalog()?.transferFiles ?: _uiState.value.transferFiles
+                val merged = (listOf(added) + diskTransfers)
+                    .distinctBy { it.id }
+                    .sortedByDescending { it.createdAtMillis }
+                _uiState.update { st ->
+                    repo.saveCachedCatalog(
+                        CatalogCache(
+                            rootFolderId = rootId,
+                            channels = st.channels,
+                            images = st.allImages,
+                            throwawayFolderId = folderId,
+                            filesFolderId = st.filesFolderId,
+                            transferFiles = merged,
+                        )
+                    )
+                    st.copy(
+                        rootFolderId = rootId,
+                        throwawayFolderId = folderId,
+                        transferFiles = merged,
+                        busyMessage = null,
+                    )
+                }
+                toast("Sent text to Throwaway")
+                KomaWidgets.refreshThrowaway(getApplication())
+            }.onFailure { err ->
+                _uiState.update { it.copy(busyMessage = null) }
+                toast(err.message ?: "Text upload failed")
+            }
+        }
+    }
+
+    fun pasteClipboardToThrowaway() {
+        val text = MediaExport.readTextFromClipboard(getApplication())
+        if (text.isNullOrBlank()) {
+            toast("Clipboard has no text")
+            return
+        }
+        uploadThrowawayText(text)
+    }
+
+    fun copyTransferText(file: DriveTransferFile) {
+        val inline = file.inlineText
+        if (inline != null) {
+            MediaExport.copyTextToClipboard(getApplication(), inline)
+            toast("Copied to clipboard")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Copying text...") }
+            runCatching { repo.downloadTransferText(file) }
+                .onSuccess { text ->
+                    MediaExport.copyTextToClipboard(getApplication(), text)
+                    _uiState.update { it.copy(busyMessage = null) }
+                    toast("Copied to clipboard")
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(busyMessage = null) }
+                    toast(err.message ?: "Copy failed")
+                }
+        }
+    }
+
+    fun shareTransferText(file: DriveTransferFile) {
+        val inline = file.inlineText
+        if (inline != null) {
+            MediaExport.shareText(getApplication(), inline)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Loading text...") }
+            runCatching { repo.downloadTransferText(file) }
+                .onSuccess { text ->
+                    _uiState.update { it.copy(busyMessage = null) }
+                    MediaExport.shareText(getApplication(), text)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(busyMessage = null) }
+                    toast(err.message ?: "Share failed")
                 }
         }
     }
@@ -692,9 +846,33 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun mergeRecentTransfers(remote: List<DriveTransferFile>): List<DriveTransferFile> {
+        val now = System.currentTimeMillis()
+        val remoteIds = remote.map { it.id }.toSet()
+        val extras = synchronized(recentTransferUploads) {
+            val iter = recentTransferUploads.entries.iterator()
+            val keep = ArrayList<DriveTransferFile>()
+            while (iter.hasNext()) {
+                val (id, file) = iter.next()
+                if (id in remoteIds || (now - file.createdAtMillis) > 30_000L) {
+                    iter.remove()
+                } else {
+                    keep.add(file)
+                }
+            }
+            keep
+        }
+        if (extras.isEmpty()) return remote
+        return (extras + remote).distinctBy { it.id }.sortedByDescending { it.createdAtMillis }
+    }
+
     private fun removeLocalTransferFile(fileId: String) {
+        synchronized(recentTransferUploads) {
+            recentTransferUploads.remove(fileId)
+        }
         _uiState.update { st ->
-            val remaining = st.transferFiles.filterNot { it.id == fileId }
+            val diskTransfers = repo.loadCachedCatalog()?.transferFiles ?: st.transferFiles
+            val remaining = diskTransfers.filterNot { it.id == fileId }
             st.rootFolderId?.let { rootId ->
                 repo.saveCachedCatalog(
                     CatalogCache(
@@ -709,6 +887,7 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
             }
             st.copy(transferFiles = remaining)
         }
+        KomaWidgets.refreshThrowaway(getApplication())
     }
 
     fun signOut() {
@@ -731,6 +910,7 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         toast("Signed out")
+        KomaWidgets.refreshAll(getApplication())
     }
 
     fun clearToast() {
@@ -757,6 +937,7 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
                 activeTab = validTab,
             )
         }
+        KomaWidgets.refreshAll(getApplication())
     }
 
     private fun updateLocalCatalog(nextImages: List<DriveImage>) {
@@ -784,5 +965,6 @@ class KomaViewModel(application: Application) : AndroidViewModel(application) {
                 allImages = nextImages,
             )
         }
+        KomaWidgets.refreshAll(getApplication())
     }
 }

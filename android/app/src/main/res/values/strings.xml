@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">koma</string>
+    <string name="widget_home_label">koma · Home</string>
+    <string name="widget_home_desc">Recent images across all channels</string>
+    <string name="widget_throwaway_label">koma · Throwaway</string>
+    <string name="widget_throwaway_desc">One-shot file &amp; clipboard transfer</string>
+    <string name="widget_gallery_frame_label">koma · Channel &amp; Frame</string>
+    <string name="widget_gallery_frame_desc">Pin a channel grid or single picture frame</string>
 </resources>

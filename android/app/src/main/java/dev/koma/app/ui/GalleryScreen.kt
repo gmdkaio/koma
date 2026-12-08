@@ -48,6 +48,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
@@ -66,6 +68,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
@@ -73,6 +77,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -107,6 +112,7 @@ import dev.koma.app.data.DriveTransferFile
 import dev.koma.app.data.FileBucket
 import dev.koma.app.data.KomaTheme
 import dev.koma.app.data.formatBytes
+import dev.koma.app.data.formatRelativeAge
 import dev.koma.app.ui.theme.LocalKomaPalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -163,6 +169,16 @@ fun GalleryScreen(
             } else {
                 viewModel.handleIncomingShare(uris)
             }
+        }
+    }
+
+    LaunchedEffect(state.pendingWidgetUpload, state.activeTab) {
+        if (!state.pendingWidgetUpload) return@LaunchedEffect
+        viewModel.consumePendingWidgetUpload()
+        if (state.activeTab is ActiveTab.Throwaway || state.activeTab is ActiveTab.Files) {
+            docPicker.launch(arrayOf("*/*"))
+        } else {
+            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         }
     }
 
@@ -226,9 +242,13 @@ fun GalleryScreen(
                     isSyncing = state.isSyncing,
                     onMenu = { scope.launch { drawerState.open() } },
                     onUpload = { docPicker.launch(arrayOf("*/*")) },
+                    onPasteClipboard = viewModel::pasteClipboardToThrowaway,
+                    onSendText = viewModel::uploadThrowawayText,
                     onSync = viewModel::syncNow,
                     onSave = { viewModel.receiveTransferFile(it, shareInsteadOfSave = false) },
                     onShare = { viewModel.receiveTransferFile(it, shareInsteadOfSave = true) },
+                    onCopyText = viewModel::copyTransferText,
+                    onShareText = viewModel::shareTransferText,
                     onDelete = viewModel::deleteTransferFile,
                 )
             } else {
@@ -990,12 +1010,17 @@ private fun FileBucketContent(
     isSyncing: Boolean,
     onMenu: () -> Unit,
     onUpload: () -> Unit,
+    onPasteClipboard: () -> Unit,
+    onSendText: (String) -> Unit,
     onSync: () -> Unit,
     onSave: (DriveTransferFile) -> Unit,
     onShare: (DriveTransferFile) -> Unit,
+    onCopyText: (DriveTransferFile) -> Unit,
+    onShareText: (DriveTransferFile) -> Unit,
     onDelete: (DriveTransferFile) -> Unit,
 ) {
     val palette = LocalKomaPalette.current
+    var draftText by remember { mutableStateOf("") }
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
@@ -1027,6 +1052,32 @@ private fun FileBucketContent(
                     fontFamily = FontFamily.Monospace,
                 )
                 Spacer(Modifier.weight(1f))
+                if (bucket == FileBucket.THROWAWAY) {
+                    Surface(
+                        onClick = onPasteClipboard,
+                        color = palette.accent,
+                        contentColor = palette.accentFg,
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.ContentPaste,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "Paste",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(2.dp))
+                }
                 IconButton(onClick = onUpload) {
                     Icon(Icons.Rounded.Add, contentDescription = "Upload files", tint = palette.fg)
                 }
@@ -1043,7 +1094,7 @@ private fun FileBucketContent(
 
         Text(
             text = if (bucket == FileBucket.THROWAWAY) {
-                "One-shot inbox: saving or sharing a file removes it from Drive automatically."
+                "Files clear after save or share. Clipboard text stays until deleted or 1 hour."
             } else {
                 "Persistent work & general files synced with your PC."
             },
@@ -1051,6 +1102,63 @@ private fun FileBucketContent(
             fontSize = 12.sp,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
         )
+
+        if (bucket == FileBucket.THROWAWAY) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = draftText,
+                    onValueChange = { draftText = it },
+                    placeholder = {
+                        Text(
+                            text = "Type or paste text to send...",
+                            color = palette.muted,
+                            fontSize = 13.sp,
+                        )
+                    },
+                    maxLines = 3,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = palette.surface,
+                        unfocusedContainerColor = palette.surface,
+                        focusedBorderColor = palette.accent,
+                        unfocusedBorderColor = palette.border,
+                        focusedTextColor = palette.fg,
+                        unfocusedTextColor = palette.fg,
+                        cursorColor = palette.accent,
+                    ),
+                    shape = RoundedCornerShape(9.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(
+                    onClick = {
+                        val trimmed = draftText.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onSendText(trimmed)
+                            draftText = ""
+                        }
+                    },
+                    color = if (draftText.isNotBlank()) palette.accent else palette.surfaceElevated,
+                    contentColor = if (draftText.isNotBlank()) palette.accentFg else palette.muted,
+                    shape = RoundedCornerShape(9.dp),
+                ) {
+                    Box(
+                        modifier = Modifier.size(48.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "Send text",
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                }
+            }
+        }
 
         if (files.isEmpty()) {
             Box(
@@ -1060,18 +1168,32 @@ private fun FileBucketContent(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "Tap + to pick any file, or upload from PC.",
+                    text = if (bucket == FileBucket.THROWAWAY) {
+                        "Tap Paste, type a snippet, tap + for a file, or share text from any app."
+                    } else {
+                        "Tap + to pick any file, or upload from PC."
+                    },
                     color = palette.muted,
                     fontSize = 13.5.sp,
                 )
             }
         } else {
+            var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+            val hasTextSnippets = bucket == FileBucket.THROWAWAY && files.any { it.isTextSnippet }
+            LaunchedEffect(hasTextSnippets) {
+                if (!hasTextSnippets) return@LaunchedEffect
+                while (isActive) {
+                    nowMillis = System.currentTimeMillis()
+                    delay(30_000L)
+                }
+            }
             LazyColumn(
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(files, key = { it.id }) { file ->
+                    val isText = bucket == FileBucket.THROWAWAY && file.isTextSnippet
                     Surface(
                         color = palette.surface,
                         contentColor = palette.fg,
@@ -1101,33 +1223,68 @@ private fun FileBucketContent(
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = file.filename,
+                                    text = if (isText) file.previewText else file.filename,
                                     color = palette.fg,
                                     fontSize = 13.5.sp,
                                     fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
+                                    fontFamily = if (isText && !file.isUrlSnippet) FontFamily.Monospace else FontFamily.Default,
+                                    maxLines = if (isText) 2 else 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                val subtitle = if (isText) {
+                                    val age = formatRelativeAge(file.createdAtMillis, nowMillis)
+                                    val ttl = file.remainingTtlMinutes(nowMillis)
+                                    val left = if (file.isUrlSnippet) {
+                                        "Link"
+                                    } else {
+                                        val chars = file.inlineText?.length
+                                        if (chars != null) "$chars chars" else formatBytes(file.sizeBytes)
+                                    }
+                                    listOfNotNull(
+                                        left,
+                                        age.takeIf { it.isNotEmpty() },
+                                        ttl?.let { "${it}m left" },
+                                    ).joinToString(" · ")
+                                } else {
+                                    formatBytes(file.sizeBytes)
+                                }
                                 Text(
-                                    text = formatBytes(file.sizeBytes),
+                                    text = subtitle,
                                     color = palette.muted,
                                     fontSize = 11.5.sp,
                                     fontFamily = FontFamily.Monospace,
                                 )
                             }
-                            IconButton(onClick = { onSave(file) }) {
-                                Icon(
-                                    Icons.Rounded.Download,
-                                    contentDescription = if (bucket == FileBucket.THROWAWAY) "Save & Clear" else "Save",
-                                    tint = palette.fg,
-                                )
-                            }
-                            IconButton(onClick = { onShare(file) }) {
-                                Icon(
-                                    Icons.Rounded.Share,
-                                    contentDescription = "Share",
-                                    tint = palette.fg,
-                                )
+                            if (isText) {
+                                IconButton(onClick = { onCopyText(file) }) {
+                                    Icon(
+                                        Icons.Rounded.ContentCopy,
+                                        contentDescription = "Copy text",
+                                        tint = palette.fg,
+                                    )
+                                }
+                                IconButton(onClick = { onShareText(file) }) {
+                                    Icon(
+                                        Icons.Rounded.Share,
+                                        contentDescription = "Share text",
+                                        tint = palette.fg,
+                                    )
+                                }
+                            } else {
+                                IconButton(onClick = { onSave(file) }) {
+                                    Icon(
+                                        Icons.Rounded.Download,
+                                        contentDescription = if (bucket == FileBucket.THROWAWAY) "Save & Clear" else "Save",
+                                        tint = palette.fg,
+                                    )
+                                }
+                                IconButton(onClick = { onShare(file) }) {
+                                    Icon(
+                                        Icons.Rounded.Share,
+                                        contentDescription = "Share",
+                                        tint = palette.fg,
+                                    )
+                                }
                             }
                             IconButton(onClick = { onDelete(file) }) {
                                 Icon(
