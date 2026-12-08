@@ -6,8 +6,9 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$repo_root/scripts/oauth-env.sh" "$APPDATA/koma/gdrive_client.json"
+source "$repo_root/scripts/oauth-env.sh" "${APPDATA:-}/koma/gdrive_client.json"
 msys="${MSYS2_ROOT:-/c/msys64}"
+msys="${msys%/}"
 ucrt="$msys/ucrt64"
 target=x86_64-pc-windows-gnu
 dist="$repo_root/dist"
@@ -41,7 +42,7 @@ install -Dm644 "$repo_root/assets/icon.png" "$out/share/icons/hicolor/512x512/ap
 cp "$ucrt/share/glib-2.0/schemas/gschemas.compiled" "$out/share/glib-2.0/schemas/"
 
 iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
-[[ -x "$iscc" ]] || iscc="$LOCALAPPDATA/Programs/Inno Setup 6/ISCC.exe"
+[[ -x "$iscc" ]] || iscc="${LOCALAPPDATA:-}/Programs/Inno Setup 6/ISCC.exe"
 if [[ -x "$iscc" ]]; then
     version="$(grep -m1 '^version' "$repo_root/Cargo.toml" | cut -d'"' -f2)"
     "$iscc" //Q "//DAppVersion=$version" "$(cygpath -w "$repo_root/scripts/koma.iss")"

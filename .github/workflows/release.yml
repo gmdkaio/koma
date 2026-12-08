@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libsqlite3-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        run: cargo test
+      - name: Build and package
+        env:
+          KOMA_GDRIVE_CLIENT_ID: ${{ secrets.KOMA_GDRIVE_CLIENT_ID }}
+          KOMA_GDRIVE_CLIENT_SECRET: ${{ secrets.KOMA_GDRIVE_CLIENT_SECRET }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && [[ -z "${KOMA_GDRIVE_CLIENT_ID}" || -z "${KOMA_GDRIVE_CLIENT_SECRET}" ]]; then
+            echo "Missing KOMA_GDRIVE_CLIENT_ID or KOMA_GDRIVE_CLIENT_SECRET secret" >&2
+            exit 1
+          fi
+          ./scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koma-linux
+          path: dist/koma-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y
+          }
+      - name: Build and package
+        env:
+          KOMA_GDRIVE_CLIENT_ID: ${{ secrets.KOMA_GDRIVE_CLIENT_ID }}
+          KOMA_GDRIVE_CLIENT_SECRET: ${{ secrets.KOMA_GDRIVE_CLIENT_SECRET }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && [[ -z "${KOMA_GDRIVE_CLIENT_ID}" || -z "${KOMA_GDRIVE_CLIENT_SECRET}" ]]; then
+            echo "Missing KOMA_GDRIVE_CLIENT_ID or KOMA_GDRIVE_CLIENT_SECRET secret" >&2
+            exit 1
+          fi
+          export MSYS2_ROOT="$(cygpath -u "$(cygpath -w /)")"
+          ./scripts/package-windows.sh
+          test -f dist/koma-setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koma-windows
+          path: dist/koma-setup.exe
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Configure keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [[ -n "${ANDROID_KEYSTORE_B64}" ]]; then
+            printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 -d > "${RUNNER_TEMP}/koma.keystore"
+            echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/koma.keystore" >> "${GITHUB_ENV}"
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 secret is unset; signing with an ephemeral debug key (Google Drive OAuth SHA-1 and in-place upgrades require the registered keystore)."
+          fi
+      - name: Test and build APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew test assembleRelease
+      - name: Stage APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk dist/koma-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koma-android
+          path: dist/koma-android.apk
+
+  release:
+    needs: [linux, windows, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify version matches tag
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          cargo_ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          android_ver="$(grep -m1 'versionName' android/app/build.gradle.kts | cut -d'"' -f2)"
+          if [[ "${cargo_ver}" != "${tag_ver}" || "${android_ver}" != "${tag_ver}" ]]; then
+            echo "Version mismatch: tag=${tag_ver} Cargo.toml=${cargo_ver} android=${android_ver}" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/koma-linux-x86_64.tar.gz
+            dist/koma-setup.exe
+            dist/koma-android.apk
