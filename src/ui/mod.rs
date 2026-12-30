@@ -2962,6 +2962,21 @@ fn watch_user_gtk_css(display: &gdk::Display) -> Option<gio::FileMonitor> {
 
     // Reload ~/.config/gtk-4.0/gtk.css live whenever iNiR/matugen overwrites it on wallpaper change.
     let user_provider = gtk4::CssProvider::new();
+    // Standalone CssProviders default to InterfaceColorScheme::Default, which matches
+    // @media (prefers-color-scheme: light) in GTK 4.20+ even when AdwStyleManager forces dark.
+    if user_provider.find_property("prefers-color-scheme").is_some() {
+        let settings = gtk4::Settings::for_display(display);
+        if settings.find_property("gtk-interface-color-scheme").is_some() {
+            settings
+                .bind_property(
+                    "gtk-interface-color-scheme",
+                    &user_provider,
+                    "prefers-color-scheme",
+                )
+                .sync_create()
+                .build();
+        }
+    }
     if gtk_css.is_file() {
         user_provider.load_from_path(&gtk_css);
     }
